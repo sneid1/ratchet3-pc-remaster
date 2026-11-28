@@ -27,6 +27,10 @@ NVIDIA, the NVIDIA logo, GeForce, RTX and DLSS are trademarks and/or registered 
 
 If you modify this project, or any covered work, by linking or combining it with the NVIDIA DLSS runtime (`nvngx_dlss.dll`) or the NVIDIA DLSS Frame Generation runtime (`nvngx_dlssg.dll`) (or a modified version of those libraries), containing parts covered by the terms of the NVIDIA RTX SDKs licence, the licensors of this project grant you additional permission to convey the resulting work. This permission covers only those two libraries: they are not part of the Corresponding Source of this project, and everything else stays under GPL-3.0-or-later.
 
+## D-DIN
+
+Under Wine (Proton on Linux and SteamOS) the game draws its text in D-DIN Bold, which `uya.exe` carries (`port/uya/fonts/D-DIN-Bold.otf`). D-DIN is © 2017 Datto Inc., licensed under the SIL Open Font License 1.1 (`port/uya/fonts/D-DIN-OFL.txt`, and `D-DIN-OFL.txt` beside `uya.exe` in the release zip); it is not covered by the GPL. On Windows the game uses Bahnschrift from Windows' own fonts, which is not distributed here.
+
 ## rac-rs
 
 `patches/rac-rs/` patch rac-rs v0.5.1 (AsobiCodes, GPL-3.0-or-later), and `port/uyaref` (the emulated reference, never what players run) is built on it.

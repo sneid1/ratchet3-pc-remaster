@@ -40,6 +40,8 @@ foreach ($f in 'NvLowLatencyVk.dll', 'nvngx_dlss.dll', 'nvngx_dlssg.dll', 'sl.co
 # The prompt atlas the game reads from the profile, and the launcher's file next to the program.
 Copy-Item -Force (Join-Path (Split-Path -Parent $Textures) 'prompts.bin') $game
 Copy-Item -Force (Join-Path $repo 'public\recomplauncher.json') $game
+# uya.exe carries D-DIN Bold for Wine (port/uya/src/text.rs); the SIL Open Font License asks for its licence to go with it.
+Copy-Item -Force (Join-Path $repo 'port\uya\fonts\D-DIN-OFL.txt') $game
 # The packs folder must exist for the game to start; the community packs arrive with the textures volumes.
 New-Item -ItemType Directory -Force (Join-Path $game 'texture_replacements') | Out-Null
 Set-Content -Encoding utf8 (Join-Path $game 'texture_replacements\README.txt') @'

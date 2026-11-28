@@ -1,6 +1,7 @@
 //! The game's text drawn with a vector font (`play`): the HUD's two bitmap fonts are 256 x 128 PSMT4 textures whose letters are
 //! 8 to 13 texels high, which no upscale of the bitmap makes clean at a PC's resolution. So each letter the game draws is drawn
-//! from Bahnschrift Bold (Windows' own squared sans, the closest system face to the game's) instead, in the game's place for it.
+//! from Bahnschrift Bold (Windows' own squared sans, the closest system face to the game's) instead, in the game's place for it;
+//! under Wine (Proton on Linux and SteamOS), which has no Bahnschrift, from D-DIN Bold, carried in the program (`face`).
 //!
 //! # The game's font tables
 //!
@@ -26,8 +27,47 @@
 //! keeps the game's spacing, baseline and line layout and only the letters' shapes are Bahnschrift's. The atlas's
 //! alpha is the letter's coverage, as the game's font's, white (0x80) as its colours: the game's vertex colours tint it.
 
-use ab_glyph::{Font, FontVec, PxScale, ScaleFont, point};
+use ab_glyph::{Font, FontVec, PxScale, ScaleFont, VariableFont, point};
 use std::collections::HashMap;
+
+/// D-DIN Bold (Datto, SIL Open Font License 1.1: `fonts/D-DIN-OFL.txt`, shipped beside the program), the DIN 1451 face that
+/// Bahnschrift is drawn from, for Wine: Proton on Linux and SteamOS has no Bahnschrift (the player on SteamOS, 28 November 2026:
+/// the game stopped with "C:\windows\Fonts/bahnschrift.tff: File not found").
+const D_DIN_BOLD: &[u8] = include_bytes!("../fonts/D-DIN-Bold.otf");
+
+/// The face the port draws its own letters in (here, and the window's overlays in `play`), and its name: Bahnschrift Bold from
+/// Windows' fonts on Windows, D-DIN Bold under Wine (`wine_version`).
+pub fn face() -> Result<(FontVec, String), String> {
+    if let Some(wine) = wine_version()? {
+        let font = FontVec::try_from_vec(D_DIN_BOLD.to_vec()).map_err(|e| format!("text: D-DIN Bold: {e}"))?;
+        return Ok((font, format!("D-DIN Bold (Wine {wine}: no Bahnschrift)")));
+    }
+    let path = format!("{}/Fonts/bahnschrift.ttf", std::env::var("WINDIR").map_err(|_| "text: no WINDIR")?);
+    let mut font = FontVec::try_from_vec(std::fs::read(&path).map_err(|e| format!("text: {path}: {e}"))?).map_err(|e| format!("text: {path}: {e}"))?;
+    // Bold, normal width.
+    font.set_variation(b"wght", 700.0);
+    font.set_variation(b"wdth", 100.0);
+    Ok((font, "Bahnschrift Bold".into()))
+}
+
+/// Wine's version when the program runs under Wine (Proton is Wine): its ntdll exports `wine_get_version`, Windows' does not.
+#[cfg(windows)]
+fn wine_version() -> Result<Option<String>, String> {
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    use windows::core::s;
+    // SAFETY: ntdll is in every process; Wine's wine_get_version takes nothing and returns a static C string.
+    unsafe {
+        let ntdll = GetModuleHandleA(s!("ntdll.dll")).map_err(|e| format!("text: ntdll: {e}"))?;
+        let Some(f) = GetProcAddress(ntdll, s!("wine_get_version")) else { return Ok(None) };
+        let f = std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "C" fn() -> *const std::ffi::c_char>(f);
+        Ok(Some(std::ffi::CStr::from_ptr(f()).to_string_lossy().into_owned()))
+    }
+}
+
+#[cfg(not(windows))]
+fn wine_version() -> Result<Option<String>, String> {
+    Ok(None)
+}
 
 /// The two font sets' character tables in the main program (code 0x20's record).
 const TABLES: [u32; 2] = [0x14_3F44, 0x14_A344];
@@ -125,12 +165,8 @@ impl Text {
                 return Err(format!("text: font set {s} has no letter A"));
             }
         }
-        let path = format!("{}/Fonts/bahnschrift.ttf", std::env::var("WINDIR").map_err(|_| "text: no WINDIR")?);
-        let mut font = FontVec::try_from_vec(std::fs::read(&path).map_err(|e| format!("text: {path}: {e}"))?).map_err(|e| format!("text: {path}: {e}"))?;
-        // Bold, normal width.
-        use ab_glyph::VariableFont;
-        font.set_variation(b"wght", 700.0);
-        font.set_variation(b"wdth", 100.0);
+        let (font, name) = face()?;
+        println!("text: the port's letters in {name}");
         // The pixel size whose cap height is CAP.
         let h_cap = font.outline_glyph(font.glyph_id('H').with_scale_and_position(PxScale::from(100.0), point(0.0, 0.0))).ok_or("text: no 'H'")?.px_bounds().height();
         let px = PxScale::from(100.0 * CAP / h_cap);
@@ -141,7 +177,7 @@ impl Text {
         let mut letters = HashMap::new();
         for ch in (0x21u8..0x7f).map(char::from) {
             let id = sf.glyph_id(ch);
-            let Some(o) = font.outline_glyph(id.with_scale_and_position(px, point(0.0, 0.0))) else { return Err(format!("text: Bahnschrift has no {ch:?}")) };
+            let Some(o) = font.outline_glyph(id.with_scale_and_position(px, point(0.0, 0.0))) else { return Err(format!("text: {name} has no {ch:?}")) };
             let b = o.px_bounds();
             let (w, h) = (b.width().ceil() as u32 + 2 * PAD, b.height().ceil() as u32 + 2 * PAD);
             if x + w > 1024 {

@@ -2782,11 +2782,8 @@ struct Glyphs {
 impl Glyphs {
     /// The characters `chars` (and the space) at a cap height of `FPS_CAP` pixels.
     fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat, chars: &str, label: &str) -> Result<Glyphs, String> {
-        use ab_glyph::{Font, FontVec, PxScale, ScaleFont, VariableFont, point};
-        let path = format!("{}/Fonts/bahnschrift.ttf", std::env::var("WINDIR").map_err(|_| format!("{label}: no WINDIR"))?);
-        let mut font = FontVec::try_from_vec(std::fs::read(&path).map_err(|e| format!("{label}: {path}: {e}"))?).map_err(|e| format!("{label}: {path}: {e}"))?;
-        font.set_variation(b"wght", 700.0);
-        font.set_variation(b"wdth", 100.0);
+        use ab_glyph::{Font, PxScale, ScaleFont, point};
+        let (font, name) = crate::text::face().map_err(|e| format!("{label}: {e}"))?;
         let h_cap = font.outline_glyph(font.glyph_id('H').with_scale_and_position(PxScale::from(100.0), point(0.0, 0.0))).ok_or_else(|| format!("{label}: no 'H'"))?.px_bounds().height();
         let px = PxScale::from(100.0 * FPS_CAP / h_cap);
         let sf = font.as_scaled(px);
@@ -2801,7 +2798,7 @@ impl Glyphs {
                 continue;
             }
             let id = sf.glyph_id(ch);
-            let o = font.outline_glyph(id.with_scale_and_position(px, point(0.0, 0.0))).ok_or_else(|| format!("{label}: no {ch:?} in {path}"))?;
+            let o = font.outline_glyph(id.with_scale_and_position(px, point(0.0, 0.0))).ok_or_else(|| format!("{label}: no {ch:?} in {name}"))?;
             let b = o.px_bounds();
             let (w, h) = (b.width().ceil() as u32, b.height().ceil() as u32);
             glyphs.insert(ch, FpsGlyph { cell: [x as f32, PAD as f32, (x + w) as f32, (PAD + h) as f32], offset: [b.min.x, b.min.y], advance: sf.h_advance(id) });
