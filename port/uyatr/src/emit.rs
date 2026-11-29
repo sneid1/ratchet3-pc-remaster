@@ -438,11 +438,12 @@ fn insn_at(i: &I, pc: u32, ctx: &Ctx, out: &mut String) -> Result<(), String> {
         return insn(i, pc, out);
     }
     let rt = i.rt();
-    // A quadword (h, v, +0xB8, +0xBC): h widened, v times the field of view's factor.
+    // A quadword (h, v, +0xB8, +0xBC): h widened, v times the field of view's factor; v kept beside the h `widen` keeps
+    // (`Cpu::view_v`, which `in_original_view` reads).
     let s = match i.m {
         M::Lwc1 => format!("{{ let w = c.rd32({}); c.f[{rt}] = c.widen(w); }}", addr(i)),
-        M::Lq => setq(rt, &format!("{{ let (a, b) = c.rd128({}); let h = c.widen(a as u32); let v = c.fov((a >> 32) as u32); ((v as u64) << 32 | h as u64, b) }}", addr(i))),
-        M::Lqc2 if rt != 0 => format!("{{ let (a, b) = c.rd128({}); let h = c.widen(a as u32); let v = c.fov((a >> 32) as u32); c.vf[{rt}] = [h, v, b as u32, (b >> 32) as u32]; }}", addr(i)),
+        M::Lq => setq(rt, &format!("{{ let (a, b) = c.rd128({}); let h = c.widen(a as u32); let v = c.fov((a >> 32) as u32); c.view_v = v; ((v as u64) << 32 | h as u64, b) }}", addr(i))),
+        M::Lqc2 if rt != 0 => format!("{{ let (a, b) = c.rd128({}); let h = c.widen(a as u32); let v = c.fov((a >> 32) as u32); c.view_v = v; c.vf[{rt}] = [h, v, b as u32, (b >> 32) as u32]; }}", addr(i)),
         m => return Err(format!("{pc:08x}: a view tangent load to widen is a {m:?}")),
     };
     writeln!(out, "{s}").unwrap();

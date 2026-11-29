@@ -1,7 +1,7 @@
-//! `uya sounds DISC LEVEL OUT [--sound BANK:SOUND,...]`: the engine plays a bank's sounds into WAVs, to be listened to.
+//! `uya sounds DISC LEVEL OUT [--sound BANK:SOUND,...] [--hq]`: the engine plays a bank's sounds into WAVs, to be listened to.
 //!
-//! LEVEL is a story level (its LEVEL file's banks 1 and 7-9, labelled by the block that holds them) or `fe` (the front end's own
-//! bank). Without `--sound` every sound of every bank is played one after another into one WAV per bank (`OUT/<label>.wav`, with
+//! LEVEL is a story level (its LEVEL file's banks 1 and 7-9, labelled by the block that holds them), `fe` (the front end's own
+//! bank) or `wad7` (the weapon banks of WAD7's gadget records, `W7-RECORD-ENTRY`). Without `--sound` every sound of every bank is played one after another into one WAV per bank (`OUT/<label>.wav`, with
 //! 0.4 s between sounds) and `OUT/<label>.txt` lists each sound's start time, length and commands; with it the named sounds
 //! (`BANK` the bank's label as printed, `SOUND` its index) go to `OUT/<label>-<sound>.wav`, one each. A sound that is still playing
 //! after 4 s is let go (a sustained or looping one), and what it leaves is rendered for another 2 s at most.
@@ -70,12 +70,27 @@ pub fn banks(iso: &str, level: &str) -> Result<Vec<(String, uyafmt::sbank::Bank)
     if level == "fe" {
         return Ok(vec![("fe".to_string(), uyafmt::sbank::front_bank(iso)?)]);
     }
-    let n: usize = level.parse().map_err(|_| format!("sounds: LEVEL is a story level or fe, not {level}"))?;
+    if level == "wad7" {
+        // The weapon banks of WAD7's gadget records (the ones the game loads for a weapon in use), labelled by record and entry.
+        let mut out = Vec::new();
+        for (label, bytes) in disc_banks(iso)?.into_iter().filter(|(l, _)| l.starts_with("WAD7")) {
+            match uyafmt::sbank::decode(&bytes) {
+                Ok(b) if b.id == super::WEAPON_BANK => {
+                    let words: Vec<&str> = label.split_whitespace().collect();
+                    out.push((format!("W7-{}-{}", words[2], words[4]), b));
+                }
+                Ok(_) => {}
+                Err(e) => println!("sounds: {label}: not decoded: {e}"),
+            }
+        }
+        return Ok(out);
+    }
+    let n: usize = level.parse().map_err(|_| format!("sounds: LEVEL is a story level, fe or wad7, not {level}"))?;
     Ok(uyafmt::sbank::level_banks(iso, n)?.into_iter().map(|(k, b)| (format!("L{n:02}-b{k}"), b)).collect())
 }
 
 pub fn sounds(a: &[String]) -> Result<(), String> {
-    let (iso, level, out) = (a.get(1).ok_or("usage: uya sounds DISC LEVEL OUT [--sound LABEL:SOUND,...]")?, a.get(2).ok_or("sounds: LEVEL")?, a.get(3).ok_or("sounds: OUT")?);
+    let (iso, level, out) = (a.get(1).ok_or("usage: uya sounds DISC LEVEL OUT [--sound LABEL:SOUND,...] [--hq]")?, a.get(2).ok_or("sounds: LEVEL")?, a.get(3).ok_or("sounds: OUT")?);
     let only: Vec<(String, usize)> = match a.iter().position(|x| x == "--sound") {
         Some(i) => a
             .get(i + 1)
@@ -90,6 +105,8 @@ pub fn sounds(a: &[String]) -> Result<(), String> {
     };
     std::fs::create_dir_all(out).map_err(|e| format!("{out}: {e}"))?;
     let mut e = Engine::new(&uyafmt::sbank::sound_modules(iso)?)?;
+    // `--hq`: AUDIO > MIXING's windowed sinc for the voices' samples, as the port's high quality mix reads them.
+    e.set_hq(a.iter().any(|x| x == "--hq"));
     for (label, bank) in banks(iso, level)? {
         let nsounds = bank.sounds.len();
         println!("{label}: bank id {:#x}, number {}, {nsounds} sounds, {} tones, {:.1} s of ADPCM", bank.id, bank.number, bank.tones.len(), bank.samples.len() as f64 / 16.0 * 28.0 / 44100.0);

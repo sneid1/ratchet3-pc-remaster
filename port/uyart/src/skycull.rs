@@ -1412,6 +1412,9 @@ fn f4a5220(c: &mut Cpu, k: F) {
                 lqc2(c, 8, (c.r[AT] as u32).wrapping_add(0x00000020));
                 lqc2(c, 20, (c.r[AT] as u32).wrapping_add(0x00000040));
                 lqc2(c, 22, (c.r[AT] as u32).wrapping_add(0x00000060));
+                // The tangents and secants the layer's clusters are culled with, opened while pictures between frames are drawn.
+                c.vf[20] = c.open_view(c.vf[20]);
+                c.vf[22] = c.open_frustum(c.vf[22], c.vf[20][0], c.vf[20][1]);
                 c.r[AT] = sx(k.hi(c, 0x004a5240));
                 c.r[AT] = add32(c.r[AT], k.lo(c, 0x004a5244) as u64);
                 lqc2(c, 11, c.r[AT] as u32);

@@ -14,11 +14,6 @@ pub enum Packet {
     Audio { track: u8, pts: Option<u64>, data: Vec<u8> },
 }
 
-/// The audio track of a front-end language (0 English, 1 French, 2 German, 3 Spanish, 4 Italian). Track 1 is unused on the disc.
-pub fn track_for_language(lang: u8) -> u8 {
-    [0u8, 2, 3, 4, 5][lang.min(4) as usize]
-}
-
 /// The program stream's packets, read as they come from `R`.
 pub struct Demuxer<R: Read> {
     r: R,

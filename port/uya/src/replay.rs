@@ -915,7 +915,10 @@ pub struct Replay {
 impl Replay {
     /// Whether a picture between the frame before and this one can be drawn (both drew the world, one field apart, no cut).
     pub fn between(&self) -> bool {
-        self.prev.is_some()
+        // The culls opened the view by `uyart::CULL_OPEN` at each side for the camera between the two (`uyart::set_between`): a camera
+        // that turned more than that (a fast mouse, the stick at its fastest, a gap of several fields) sees what frame N's culls
+        // dropped, so its frame is shown as it was drawn.
+        self.prev.as_ref().is_some_and(|prev| turned_within_cull(prev, &self.cam))
     }
 
     /// The flag a later frame sets when this frame's ties are no longer on the GPU as it drew them (`stale`).
@@ -928,8 +931,8 @@ impl Replay {
     /// DLSS the commands before its own go to `done` (`play`), submitted before `enc`, and the pictures are drawn in the order
     /// they are shown (DLSS's history is theirs).
     pub(crate) fn draw(&self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, t: &Target, alpha: f32, profile: Option<&crate::gpu_profile::Recording>, done: &mut Chunks) -> Result<(), String> {
-        let alpha = if self.prev.is_some() { alpha } else { 1.0 };
-        let cam = self.prev.as_ref().map_or(self.cam, |prev| between(prev, &self.cam, alpha));
+        let alpha = if self.between() { alpha } else { 1.0 };
+        let cam = self.prev.as_ref().filter(|_| self.between()).map_or(self.cam, |prev| between(prev, &self.cam, alpha));
         let fresh = !self.rendered.load(std::sync::atomic::Ordering::Acquire);
         if fresh && self.cut {
             // Loading can overlap a final old-level snapshot. Reset at execution of the new shot, not only at preparation.
@@ -968,6 +971,23 @@ impl Replay {
         self.rendered.store(true, std::sync::atomic::Ordering::Release);
         Ok(())
     }
+}
+
+/// Whether the view of camera `a` (the frame before's) lies within what camera `b`'s culls kept: each of `a`'s four corner rays,
+/// (+-h, +-v, 1) on its right, up and forward, seen from `b` within `b`'s tangents opened by `uyart::CULL_OPEN`
+/// (`uycpu::Cpu::open_tan`, as the culls open them). Forward and up each within the opening's angle is not enough: a roll turns
+/// the corners about forward, and at 32:9 (h 1.709, v 0.4805, opened v 0.6167) a roll of 4.7 degrees takes a corner past the
+/// opened v.
+fn turned_within_cull(a: &Camera, b: &Camera) -> bool {
+    let dot = |x: [f32; 3], y: [f32; 3]| x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
+    let cross = |x: [f32; 3], y: [f32; 3]| [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
+    let (ra, rb) = (cross(a.forward, a.up), cross(b.forward, b.up));
+    let (h, v) = (uyart::Cpu::open_tan(b.tan[0]), uyart::Cpu::open_tan(b.tan[1]));
+    [(1.0f32, 1.0f32), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)].iter().all(|&(sx, sy)| {
+        let ray: [f32; 3] = std::array::from_fn(|i| a.forward[i] + sx * a.tan[0] * ra[i] + sy * a.tan[1] * a.up[i]);
+        let z = dot(ray, b.forward);
+        z > 0.0 && dot(ray, rb).abs() <= h * z && dot(ray, b.up).abs() <= v * z
+    })
 }
 
 /// The most a camera moves in one field that is still the same shot: farther, or turned more, is a cut (a cutscene's next shot,

@@ -2817,11 +2817,13 @@ fn f43ea78(c: &mut Cpu, k: F, a0: u32, a1: u32, a2: u32, a3: u32, ra: u64, sp: u
     lqc2(c, 19, view + 0xa0);
     {
         let (a, b) = c.rd128(view + 0xb0);
-        let (hh, vv) = if wide { (c.widen(a as u32), c.fov((a >> 32) as u32)) } else { (a as u32, (a >> 32) as u32) };
-        c.vf[20] = [hh, vv, b as u32, (b >> 32) as u32];
+        c.vf[20] = if wide { c.cull_view(a, b) } else { [a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32] };
     }
     lqc2(c, 21, view + 0x1e0);
     lqc2(c, 22, view + 0x1f0);
+    if wide {
+        c.vf[22] = c.open_frustum(c.vf[22], c.vf[20][0], c.vf[20][1]);
+    }
     lqc2(c, 23, view + 0x200);
     for (q, n) in [V1, A0, A1, A2, A3, T0].into_iter().enumerate() {
         let v = c.rd128(templates + 16 * q as u32);

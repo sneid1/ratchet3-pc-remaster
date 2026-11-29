@@ -501,7 +501,7 @@ fn menu_labels(prims: &[(usize, EePrim)], look: &Look, out: &mut Prompts, answer
         for (r, rgba) in parts {
             let corner = |u: f32, v: f32| crate::effects::GsVertex { x: u as f64 * FRAME.0 + xo, y: v as f64 * FRAME.1 + yo, z, rgba, ..t.verts[0] };
             // A sprite (PRIM 6), alpha blended (ABE), untextured.
-            out.plates.push((first, EePrim { prim: 6 | 0x40, verts: crate::mobies::Verts::new(&[corner(r[0], r[1]), corner(r[2], r[3])]), texels: None, clut: None, ..t.clone() }));
+            out.plates.push((first, t.with(crate::mobies::Verts::new(&[corner(r[0], r[1]), corner(r[2], r[3])]), |s| { s.prim = 6 | 0x40; s.texels = None; s.clut = None; })));
         }
         answers.push(crate::input::Answer { rect, button: pad, modal: !footer });
     }
@@ -640,7 +640,7 @@ fn port_lines(prims: &[(usize, EePrim)], look: &Look, out: &mut Prompts, made: &
                 };
                 let clamp = 0xa | (cell[0] as u64) << 4 | (cell[2] as u64) << 14 | (cell[1] as u64) << 24 | (cell[3] as u64) << 34;
                 let corner = |x: f64, y: f64, u: u32, v: u32| crate::effects::GsVertex { x, y, u: u as f32, v: v as f32, s: u as f32, t: v as f32, q: 1.0, rgba: colour, ..t.verts[0] };
-                let p = EePrim { prim: t.prim & !7 | 6 | 0x100, clamp, verts: crate::mobies::Verts::new(&[corner(r[0], r[1], cell[0], cell[1]), corner(r[2], r[3], cell[2] + 1, cell[3] + 1)]), ..t.clone() };
+                let p = t.with(crate::mobies::Verts::new(&[corner(r[0], r[1], cell[0], cell[1]), corner(r[2], r[3], cell[2] + 1, cell[3] + 1)]), |s| { s.prim = s.prim & !7 | 6 | 0x100; s.clamp = clamp; });
                 let d = drawn(&p, &look.text).expect("a letter made on its font's cell");
                 made.push((d, clamp, r));
                 out.plates.push((st.at, p));
@@ -662,14 +662,14 @@ fn plate_prims(r: [f32; 4], look: crate::menus::Plate, shape: crate::menus::Shap
     };
     let (xo, yo) = ((t.xyoffset & 0xffff) as f64 / 16.0, (t.xyoffset >> 32 & 0xffff) as f64 / 16.0);
     let v = |u: f32, w: f32, rgba: [u8; 4]| crate::effects::GsVertex { x: u as f64 * FRAME.0 + xo, y: w as f64 * FRAME.1 + yo, rgba, ..t.verts[0] };
-    let sprite = |e: [f32; 4], rgba: [u8; 4]| EePrim { prim: 6 | 0x40, verts: crate::mobies::Verts::new(&[v(e[0], e[1], rgba), v(e[2], e[3], rgba)]), texels: None, clut: None, ..t.clone() };
+    let sprite = |e: [f32; 4], rgba: [u8; 4]| t.with(crate::mobies::Verts::new(&[v(e[0], e[1], rgba), v(e[2], e[3], rgba)]), |s| { s.prim = 6 | 0x40; s.texels = None; s.clut = None; });
     let (bx, by) = (0.002, 0.003);
     let mut out = vec![sprite(r, fill)];
     for e in [[r[0], r[1], r[2], r[1] + by], [r[0], r[3] - by, r[2], r[3]], [r[0], r[1], r[0] + bx, r[3]], [r[2] - bx, r[1], r[2], r[3]]] {
         out.push(sprite(e, edge));
     }
     let (cx, cy, hw, hh) = ((r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0, (r[2] - r[0]) * 0.32, (r[3] - r[1]) * 0.26);
-    let tri = |a: (f32, f32), b: (f32, f32), c: (f32, f32)| EePrim { prim: 3 | 0x40, verts: crate::mobies::Verts::new(&[v(a.0, a.1, edge), v(b.0, b.1, edge), v(c.0, c.1, edge)]), texels: None, clut: None, ..t.clone() };
+    let tri = |a: (f32, f32), b: (f32, f32), c: (f32, f32)| t.with(crate::mobies::Verts::new(&[v(a.0, a.1, edge), v(b.0, b.1, edge), v(c.0, c.1, edge)]), |s| { s.prim = 3 | 0x40; s.texels = None; s.clut = None; });
     match shape {
         Shape::Box => {}
         Shape::Up => out.push(tri((cx, cy - hh), (cx + hw, cy + hh), (cx - hw, cy + hh))),
@@ -738,7 +738,7 @@ fn shoulders(prims: &[(usize, EePrim)], look: &Look, out: &mut Prompts, answers:
                     continue;
                 }
                 let verts: Vec<crate::effects::GsVertex> = p.verts.iter().map(|v| crate::effects::GsVertex { rgba: [v.rgba[0], v.rgba[1], v.rgba[2], 0x60], ..*v }).collect();
-                let lit = EePrim { prim: p.prim | 0x40, alpha: 0x48, scissor: x0 as u64 | (x1 as u64) << 16 | (y0 as u64) << 32 | (y1 as u64) << 48, verts: crate::mobies::Verts::new(&verts), ..p.clone() };
+                let lit = p.with(crate::mobies::Verts::new(&verts), |s| { s.prim |= 0x40; s.alpha = 0x48; s.scissor = x0 as u64 | (x1 as u64) << 16 | (y0 as u64) << 32 | (y1 as u64) << 48; });
                 out.plates.push((k + 1, lit));
             }
         }
@@ -818,7 +818,7 @@ fn named_buttons(prims: &[(usize, EePrim)], hud: &[usize], look: &Look, out: &mu
             let t = &prims[*word.iter().min().expect("a letter")].1;
             let (xo, yo) = ((t.xyoffset & 0xffff) as f64 / 16.0, (t.xyoffset >> 32 & 0xffff) as f64 / 16.0);
             let corner = |u: f32, v: f32| crate::effects::GsVertex { x: u as f64 * FRAME.0 + xo, y: v as f64 * FRAME.1 + yo, rgba: [0x80; 4], ..t.verts[0] };
-            let icon = EePrim { prim: 6 | 0x10 | 0x40 | 0x100, texels: Some(crate::mobies::Upload { src: ICONS + k as u32, psm: 0x13, w: 1, h: 1, regs: None }), clut: None, verts: crate::mobies::Verts::new(&[corner(cx - gw / 2.0, cy - gh / 2.0), corner(cx + gw / 2.0, cy + gh / 2.0)]), ..t.clone() };
+            let icon = t.with(crate::mobies::Verts::new(&[corner(cx - gw / 2.0, cy - gh / 2.0), corner(cx + gw / 2.0, cy + gh / 2.0)]), |s| { s.prim = 6 | 0x10 | 0x40 | 0x100; s.texels = Some(crate::mobies::Upload { src: ICONS + k as u32, psm: 0x13, w: 1, h: 1, regs: None }); s.clut = None; });
             out.plates.push((word.iter().max().expect("a letter") + 1, icon));
         }
     }
@@ -967,7 +967,7 @@ pub(crate) fn swap(p: &EePrim, tex: &mut crate::eedraw::EeTextures, device: &wgp
                 i
             }
         };
-        return Some((EePrim { texels: None, ..p.clone() }, i));
+        return Some((p.with(p.verts, |s| s.texels = None), i));
     }
     // A glyph or a letter samples one of the HUD's fonts or glyph sheets (`glyph`, `letter`); any other primitive is neither, and
     // goes no further (the sea's 20,000 textured triangles a frame come through here).
@@ -1143,8 +1143,7 @@ fn slot_pictures(prims: &[(usize, EePrim)], look: &Look, out: &mut Prompts) {
         let tx = &look.pictures[k];
         let (w, h) = (tx.width as u32, tx.height as u32);
         let corner = |u: f32, v: f32, s: u32, t: u32| crate::effects::GsVertex { s: 0.0, t: 0.0, q: 1.0, rgba: [0x80; 4], x: xo + u as f64 * FRAME.0, y: yo + v as f64 * FRAME.1, z: 0.0, f: 0, u: s as f32, v: t as f32 };
-        let p = EePrim {
-            after: *at,
+        let p = crate::mobies::EePrim { after: *at, st: std::sync::Arc::new(crate::mobies::EeState {
             // A sprite, textured, blended, UV in texels.
             prim: 6 | 0x10 | 0x40 | 0x100,
             frame: 0x8_00F4,
@@ -1163,16 +1162,23 @@ fn slot_pictures(prims: &[(usize, EePrim)], look: &Look, out: &mut Prompts) {
             texels: Some(crate::mobies::Upload { src: PICTURES + k as u32, psm: 0x13, w, h, regs: None }),
             clut: None,
             texa: t.texa,
-            verts: crate::mobies::Verts::new(&[corner(r[0], r[1], 0, 0), corner(r[2], r[3], w, h)]),
-            fill: false,
-        };
+        }), verts: crate::mobies::Verts::new(&[corner(r[0], r[1], 0, 0), corner(r[2], r[3], w, h)]), fill: false };
         out.plates.push((before, p.clone()));
         // The frame: left, right, top and bottom strips (GS pixels about the picture's corners).
         let (px0, py0, px1, py1) = (r[0] as f64 * FRAME.0, r[1] as f64 * FRAME.1, r[2] as f64 * FRAME.0, r[3] as f64 * FRAME.1);
         for [a, b, c, d] in [[px0 - 1.0, py0, px0 + 1.0, py1 + 2.0], [px1, py0, px1 + 2.0, py1 + 2.0], [px0 - 1.0, py0 - 3.0, px1 + 2.0, py0], [px0 - 1.0, py1 + 2.0, px1 + 2.0, py1 + 4.0]] {
             let v = |x: f64, y: f64| crate::effects::GsVertex { s: 0.0, t: 0.0, q: 1.0, rgba: [183, 101, 20, 51], x: xo + x, y: yo + y, z: 0.0, f: 0, u: 0.0, v: 0.0 };
-            out.plates.push((before, EePrim { prim: 6 | 0x40, tex0: 0, texels: None, verts: crate::mobies::Verts::new(&[v(a, b), v(c, d)]), ..p.clone() }));
+            out.plates.push((before, p.with(crate::mobies::Verts::new(&[v(a, b), v(c, d)]), |s| { s.prim = 6 | 0x40; s.tex0 = 0; s.texels = None; })));
         }
+    }
+}
+
+/// Whether `swap` gives nothing for `p` whatever its vertices are: its texture is none of the icons', the slot pictures', the fonts' or
+/// the sheets' (`swap`'s first three tests, which look at `texels` alone).
+pub(crate) fn never_swapped(p: &EePrim) -> bool {
+    match p.texels {
+        None => true,
+        Some(t) => t.src.checked_sub(ICONS).is_none_or(|k| k >= 0x1_0000) && t.src.checked_sub(PICTURES).is_none_or(|k| k as usize >= uyafmt::wad38::SLOT_PICTURE_COUNT) && !font_or_sheet(t.src),
     }
 }
 

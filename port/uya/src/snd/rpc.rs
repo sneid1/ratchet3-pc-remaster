@@ -88,9 +88,115 @@ fn bank_len(wrapper: &[u8]) -> Result<usize, String> {
     Ok(w[4] as usize + w[5] as usize)
 }
 
+/// The disc reads of one call, made before the engine's lock is taken (`prefetch`) and handed to the call as it asks for them
+/// (matched by sector and count; a read that was not foreseen is made by the call itself): the mixer thread makes the device's
+/// frames through that lock, and a slow disc under it left the device unfed.
+#[derive(Default)]
+pub struct Prefetch {
+    reads: Vec<((u32, u32), Vec<u8>)>,
+}
+
+impl Prefetch {
+    /// The bytes of the read `read_disc(lba, sectors)` would make, if they were read ahead (each is given once).
+    pub fn take(&mut self, lba: u32, sectors: u32) -> Option<Vec<u8>> {
+        let at = self.reads.iter().position(|(k, _)| *k == (lba, sectors))?;
+        Some(self.reads.remove(at).1)
+    }
+}
+
+/// A host that notes the disc reads made through it.
+struct Recorder<'a> {
+    host: &'a mut dyn Host,
+    reads: Vec<((u32, u32), Vec<u8>)>,
+}
+
+impl Host for Recorder<'_> {
+    fn read_ee(&mut self, addr: u32, len: usize) -> Result<Vec<u8>, String> {
+        self.host.read_ee(addr, len)
+    }
+    fn write_ee(&mut self, addr: u32, bytes: &[u8]) -> Result<(), String> {
+        self.host.write_ee(addr, bytes)
+    }
+    fn read_disc(&mut self, lba: u32, sectors: u32) -> Result<Vec<u8>, String> {
+        let b = self.host.read_disc(lba, sectors)?;
+        self.reads.push(((lba, sectors), b.clone()));
+        Ok(b)
+    }
+    fn disc_sectors(&mut self) -> u64 {
+        self.host.disc_sectors()
+    }
+    fn read_iop(&mut self, addr: u32, len: usize) -> Result<Vec<u8>, String> {
+        self.host.read_iop(addr, len)
+    }
+}
+
+/// The disc reads the call `sid` / `fno` with `send` is going to make (a bank's load, a command that reads sectors into EE
+/// memory, a stream's clips), made now. A read that fails here is left to the call, which makes it again and answers as ever; the
+/// engine's lock poisoned (the mixer thread panicked) fails it.
+pub fn prefetch(host: &mut dyn Host, engine: &std::sync::Mutex<Engine>, sid: u32, fno: u32, send: &[u8]) -> Result<Prefetch, String> {
+    let w = words(send);
+    let mut rec = Recorder { host, reads: Vec::new() };
+    let command = |rec: &mut Recorder, cid: u32, args: &[u32]| -> Result<(), String> {
+        let g = |i: usize| args.get(i).copied().unwrap_or(0);
+        match cid {
+            0x38 if g(1) != 0 => {
+                let _ = rec.read_disc(g(0), g(1));
+            }
+            0x2c => {
+                // Which clips the call will read comes from the engine (a look under its lock, not the reads): a stale answer, from
+                // an earlier command of the same batch, only leaves a read to the call or one made for nothing.
+                let end = rec.disc_sectors();
+                let clips = engine.lock().map_err(|_| "the sound engine's lock is poisoned (the mixer thread panicked)")?.stream_clips(args, end);
+                for (lba, ring) in clips {
+                    let _ = super::stream::read_clip(rec, lba, ring);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    };
+    match sid {
+        0x123456 if fno == 0x4d => {
+            let count = w.first().copied().unwrap_or(0) as usize;
+            let mut at = 4usize;
+            for _ in 0..count {
+                let Some(head) = send.get(at..at + 4) else { break };
+                let (cid, len) = (u16::from_le_bytes([head[0], head[1]]) as u32, i16::from_le_bytes([head[2], head[3]]) as i32);
+                let n = (len.max(0) as usize + 3) & !3;
+                let Some(args) = send.get(at + 4..at + 4 + n) else { break };
+                command(&mut rec, cid, &words(args))?;
+                at += 4 + n;
+            }
+        }
+        0x123456 => command(&mut rec, fno, &w)?,
+        0x123457 if fno == 3 => {
+            if let Some(&lba) = w.first()
+                && let Ok(head) = rec.read_disc(lba, 1)
+                && let Ok(len) = bank_len(&head)
+            {
+                let _ = rec.read_disc(lba, len.div_ceil(2048) as u32);
+            }
+        }
+        _ => {}
+    }
+    Ok(Prefetch { reads: rec.reads })
+}
+
 impl Engine {
     /// One call of the game's sound servers: see the module doc. A fault the sounds met since the last call fails this one.
     pub fn call(&mut self, host: &mut dyn Host, sid: u32, fno: u32, send: &[u8]) -> Result<Vec<u8>, String> {
+        let t0 = std::time::Instant::now();
+        let r = self.call_inner(host, sid, fno, send);
+        // The mixer thread waits for the engine while a call runs (the game thread holds its lock, which the disc reads no longer
+        // run under: `prefetch`): a call that stays long, in the engine's own work or in a read `prefetch` did not foresee, keeps
+        // the device unfed (UYA_SNDWATCH).
+        if super::watch_on() && t0.elapsed().as_millis() >= 50 {
+            println!("sound: tick {}: the game's call to server {sid:#x} function {fno:#x} held the engine for {} ms", self.ticks, t0.elapsed().as_millis());
+        }
+        r
+    }
+
+    fn call_inner(&mut self, host: &mut dyn Host, sid: u32, fno: u32, send: &[u8]) -> Result<Vec<u8>, String> {
         if let Some(f) = self.take_fault() {
             return Err(format!("sound engine: {f}"));
         }

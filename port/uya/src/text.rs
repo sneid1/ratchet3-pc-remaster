@@ -24,7 +24,8 @@
 //! word, bits 29-31 rounded to whole texels, and back by bits 9-15 of its second halfword, the same way, before every letter
 //! but the first: both 1 texel for every letter of both sets) and moves by the space's record width for a space (6 texels in
 //! set A, 4 in set B), so the empty column is the gap between its letters and part of the gap between its words. So the text
-//! keeps the game's spacing, baseline and line layout and only the letters' shapes are Bahnschrift's. The atlas's
+//! keeps the game's spacing, baseline and line layout and only the letters' shapes are Bahnschrift's: the printable ASCII
+//! letters and, above 0x7E, the French, German, Spanish and Italian ones (`HIGH`), accents included. The atlas's
 //! alpha is the letter's coverage, as the game's font's, white (0x80) as its colours: the game's vertex colours tint it.
 
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont, VariableFont, point};
@@ -74,6 +75,16 @@ const TABLES: [u32; 2] = [0x14_3F44, 0x14_A344];
 /// The two fonts' texels in the main program, 256 x 128 PSMT4 (`prompts.rs`'s sets).
 const FONTS: [u32; 2] = [0x14_5ED0, 0x14_C2D0];
 const CODES: std::ops::Range<u32> = 0x20..0xE1;
+/// The characters at codes 0x80 to 0xBD, the same in both sets' fonts (their cells drawn and read, 29 November 2026; the records
+/// after 0xBD are not cells of the font). '\0' marks a code left to the game's bitmap: 0x80 and 0xA4 are empty, 0x83 and 0x87 small
+/// marks and 0xB8 a bar whose characters the cells do not settle. Before 29 November 2026 every code above 0x7E kept the bitmap,
+/// so a word such as SELECCIÓN or MENÚ was drawn with one blocky letter and its accent out of place (public issue #13).
+const HIGH: &str = "\0¡©\0«®°\0»¿ÀÁÂÄÇÈÉÊÌÍÎÏÑÓÔÖÙÚÛÜßàáâäç\0èéêëìíîïñòóôöùúûüŒœ\0‘’“”…";
+
+/// The character of game code `code` above 0x7E (`HIGH`), if the port draws it.
+fn high(code: u32) -> Option<char> {
+    HIGH.chars().nth(code.checked_sub(0x80)? as usize).filter(|&c| c != '\0')
+}
 /// The atlas's cap height and the padding around each letter (pixels).
 const CAP: f32 = 48.0;
 const PAD: u32 = 6;
@@ -114,13 +125,13 @@ pub struct Text {
     pub texture: uyafmt::core::Texture,
 }
 
-/// A character's cell in its font: width and height (texels), y offset (quarter texels from the line's top), and the empty
-/// columns at its left and right.
+/// A character's cell in its font: width and height (texels), y offset (quarter texels from the line's top, signed: set B's
+/// accented capitals start a texel above it), and the empty columns at its left and right.
 #[derive(Clone, Copy)]
 struct Cell {
     w: u32,
     h: u32,
-    yo: u32,
+    yo: i32,
     empty: [u32; 2],
 }
 
@@ -141,9 +152,12 @@ impl Text {
             for code in CODES {
                 let r = boot.bytes(base + 8 * (code - 0x20), 8)?;
                 let (u0, x) = (u16::from_le_bytes([r[2], r[3]]) as u32 & 0x1ff, u32::from_le_bytes([r[4], r[5], r[6], r[7]]));
-                let (v0, yo, h, w) = (x & 0x1ff, x >> 9 & 0xff, x >> 17 & 0x3f, x >> 23 & 0x3f);
-                // Printable ASCII only: the codes above 0x7E are the other languages' letters, which keep the game's bitmap.
-                let Some(ch) = char::from_u32(code).filter(|c| c.is_ascii_graphic()) else { continue };
+                let (v0, h, w) = (x & 0x1ff, x >> 17 & 0x3f, x >> 23 & 0x3f);
+                // The y offset is a signed byte: the game's text draw (front end 0x38F140) takes 128 and up as less 256.
+                let yo = (x >> 9 & 0xff) as u8 as i8 as i32;
+                // Printable ASCII, and above 0x7E the other languages' letters (`HIGH`).
+                let ch = if code < 0x7f { char::from_u32(code).filter(|c| c.is_ascii_graphic()) } else { high(code) };
+                let Some(ch) = ch else { continue };
                 if w == 0 || h == 0 {
                     return Err(format!("text: font set {s}'s character {ch:?} has a {w} x {h} cell"));
                 }
@@ -175,7 +189,7 @@ impl Text {
         let (mut x, mut y, mut row) = (0u32, 0u32, 0u32);
         let mut glyphs = Vec::new();
         let mut letters = HashMap::new();
-        for ch in (0x21u8..0x7f).map(char::from) {
+        for ch in (0x21u8..0x7f).map(char::from).chain(HIGH.chars().filter(|&c| c != '\0')) {
             let id = sf.glyph_id(ch);
             let Some(o) = font.outline_glyph(id.with_scale_and_position(px, point(0.0, 0.0))) else { return Err(format!("text: {name} has no {ch:?}")) };
             let b = o.px_bounds();

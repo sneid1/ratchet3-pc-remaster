@@ -4,8 +4,6 @@
 //! the frames follow, the channels' in turn in chunks of `interleave` bytes (left, right, left, ...). The decoder keeps each
 //! channel's two last samples between packets.
 
-use super::pss::track_for_language;
-
 /// The SPU2's two-tap filters, in 1/64 (filter number from the frame's first byte's high nibble).
 const FILTERS: [(i32, i32); 5] = [(0, 0), (60, 0), (115, -52), (98, -55), (122, -60)];
 
@@ -44,9 +42,11 @@ fn frame(f: &[u8], h: &mut (i32, i32), out: &mut Vec<i16>) {
 }
 
 impl Track {
-    /// The track of front-end language `lang` (the movie player's third argument).
+    /// The track whose `FF A1 00 <track>` header carries `lang`: the movie player's third argument, the language byte 0x143A07,
+    /// which the game's player hands to its set-up (func_L01_004CF130's third argument) as the sound's channel as it is. Every
+    /// movie on the USA disc carries tracks 0, 2, 3, 4 and 5, each another language (1 is unused, as it is in the byte).
     pub fn new(lang: u8) -> Track {
-        Track { id: track_for_language(lang), dec: None, pts0: None }
+        Track { id: lang, dec: None, pts0: None }
     }
 
     pub fn id(&self) -> u8 {

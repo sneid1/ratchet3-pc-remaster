@@ -971,18 +971,36 @@ struct TriState {
 }
 
 /// The GS state words `TriState` comes from, and the primitive's `screen` and `flat`.
-type StateKey = ((u64, u64, u64, u64, u64, u64), (u64, u64, u64, u64, Option<crate::mobies::Upload>, Option<crate::mobies::Upload>, (bool, bool)));
+type StateKey = ((u64, u64, u64, u64, u64, u64), (u64, u64, u64, u64, Option<crate::mobies::Upload>, Option<crate::mobies::Upload>, (bool, bool)), (Option<u64>, [u64; 2]));
 
 fn state_key(p: &EePrim, screen: (bool, bool)) -> StateKey {
-    ((p.prim, p.frame, p.test, p.alpha, p.tex0, p.clamp), (p.tex1, p.xyoffset, p.scissor, p.xyoffset1, p.texels, p.clut, screen))
+    ((p.prim, p.frame, p.test, p.alpha, p.tex0, p.clamp), (p.tex1, p.xyoffset, p.scissor, p.xyoffset1, p.texels, p.clut, screen), (p.texa, p.mip))
 }
 
 /// Whether `p` with `screen` and `full` has the state `memo` was made for (`state_key`'s comparison, field by field where the
 /// primitive is, so that the sea's 20,000 primitives a frame build no key to compare). The words that tell most often come first.
 fn same_state(memo: &((StateKey, bool), TriState), p: &EePrim, screen: (bool, bool), full: bool) -> bool {
-    let (((prim, frame, test, alpha, tex0, clamp), (tex1, xyoffset, scissor, xyoffset1, texels, clut, s)), f) = &memo.0;
+    let (((prim, frame, test, alpha, tex0, clamp), (tex1, xyoffset, scissor, xyoffset1, texels, clut, s), (texa, mip)), f) = &memo.0;
     *prim == p.prim && *tex0 == p.tex0 && *alpha == p.alpha && *test == p.test && *frame == p.frame && *clamp == p.clamp && *tex1 == p.tex1 && *xyoffset == p.xyoffset
-        && *scissor == p.scissor && *xyoffset1 == p.xyoffset1 && *texels == p.texels && *clut == p.clut && *s == screen && *f == full
+        && *scissor == p.scissor && *xyoffset1 == p.xyoffset1 && *texels == p.texels && *clut == p.clut && *texa == p.texa && *mip == p.mip && *s == screen && *f == full
+}
+
+/// The primitive last put into the last draw step of `build` as a world triangle of its texture (`Fast`): its index among the frame's,
+/// where it came, whether its row was the frame's whole width, the step's last run's key and its texture's size.
+struct Fast {
+    index: usize,
+    at: usize,
+    row: bool,
+    key: Key,
+    size: (f32, f32),
+    /// Whether it was drawn into the main frame (a water pass's translucent layer is read from those alone).
+    main: bool,
+}
+
+/// Whether `a` and `b` have the GS state `same_state` compares.
+fn same_gs(a: &EePrim, b: &EePrim) -> bool {
+    a.prim == b.prim && a.tex0 == b.tex0 && a.alpha == b.alpha && a.test == b.test && a.frame == b.frame && a.clamp == b.clamp && a.tex1 == b.tex1 && a.xyoffset == b.xyoffset
+        && a.scissor == b.scissor && a.xyoffset1 == b.xyoffset1 && a.texels == b.texels && a.clut == b.clut && a.texa == b.texa && a.mip == b.mip
 }
 
 /// A primitive `build` reads: one of the frame's, where it is, or one made for it (a prompt's plate, a line's sprite), boxed so
@@ -1060,11 +1078,20 @@ fn triangle(p: &EePrim, pre: Option<&Pre>, wide_row: bool, memo: &mut Option<((S
     Ok(swapped.is_some())
 }
 
+/// Whether a row of primitives over the main frame's whole width can start at `p` (`full_width`): its leftmost vertex, less
+/// XYOFFSET, at x 1 or less.
+fn row_start(p: &EePrim) -> bool {
+    let xo = (p.xyoffset & 0xffff) as f64 / 16.0;
+    p.verts.iter().map(|v| v.x - xo).fold(f64::MAX, f64::min) <= 1.0
+}
+
 /// For each primitive, whether it is over the main frame's whole width (PLAN 4.2: drawn across the whole wide picture when 2D,
 /// `TriState::wide`): its window x (less XYOFFSET) from pixel 0 to 511 (a fade, the letterbox, a full-view pass), alone or as
 /// one of a row of primitives of the same GS state and height, each starting where the last ends (the pause's dimming: sixteen
 /// sprites 32 pixels wide).
-fn full_width(prims: &[(usize, EePrim)]) -> Vec<bool> {
+///
+/// `starts`: `row_start` of each primitive, made on the crew's threads (`prepare`).
+fn full_width(prims: &[(usize, EePrim)], starts: &[bool]) -> Vec<bool> {
     let span = |p: &EePrim| {
         let (xo, yo) = ((p.xyoffset & 0xffff) as f64 / 16.0, (p.xyoffset >> 32 & 0xffff) as f64 / 16.0);
         p.verts.iter().fold([f64::MAX, f64::MIN, f64::MAX, f64::MIN], |s, v| [s[0].min(v.x - xo), s[1].max(v.x - xo), s[2].min(v.y - yo), s[3].max(v.y - yo)])
@@ -1076,6 +1103,12 @@ fn full_width(prims: &[(usize, EePrim)]) -> Vec<bool> {
     let mut carry = None;
     while i < prims.len() {
         let p = &prims[i].1;
+        // A row starts at x 1 or less to cover the width: a primitive that starts to the right of it is in no such row, nor is any
+        // primitive after it that its row would have held (each starts where the one before ends), so it needs no row's end found.
+        if carry.is_none() && !starts[i] {
+            i += 1;
+            continue;
+        }
         let first = carry.take().unwrap_or_else(|| span(p));
         let mut hi = first[1];
         let mut j = i + 1;
@@ -1151,22 +1184,25 @@ const PRE_CHUNK: usize = 1024;
 /// `Pre` of each of the frame's triangles into `out` (None for any other primitive; the frame before's, for its room), made on the crew's threads in chunks of `PRE_CHUNK` primitives: what `triangle` and `tri_verts` make of a primitive from
 /// it alone, the projection and the camera.
 ///
-/// The crew's job also holds three chunks of the serial work `build` needs before it reads the primitives, none of which touches
-/// what `prepare` writes: the prompts' text laid out (`prompts::prepare`), each primitive's row (`full_width`) and each one's
-/// water pass; they run beside the chunks of `prepare` instead of before them. Their results are the function's.
+/// The crew's job also holds two chunks of the serial work `build` needs before it reads the primitives, none of which touches
+/// what `prepare` writes: the prompts' text laid out (`prompts::prepare`) and each primitive's water pass; they run beside the
+/// chunks of `prepare` instead of before them. Each primitive's row start is made on `prepare`'s own chunks, and `full_width`
+/// runs on the calling thread after the crew, reading only the primitives flagged. Their results are the function's.
 fn prepare(prims: &[(usize, EePrim)], proj: &Projection, cam: &Camera, out: &mut Vec<Option<Pre>>, tex: &mut EeTextures, passes: Option<&[std::ops::Range<usize>]>) -> (Vec<String>, Vec<bool>, Vec<Option<usize>>) {
     // Every slot is written below: the frame before's are kept as they are (made anew, the 3 MB of 20,000 took 0.5 ms).
     out.resize(prims.len(), None);
     let parts: Vec<std::sync::Mutex<&mut [Option<Pre>]>> = out.chunks_mut(PRE_CHUNK).map(std::sync::Mutex::new).collect();
+    // Each primitive's `row_start` (`full_width`), made beside its `Pre` on the same chunks: the rows' scan then reads the
+    // primitives it can start a row at alone, not all of the frame's 330-byte primitives (0.7 ms of 25,000 on Marcadia).
+    let mut starts = vec![false; prims.len()];
+    let start_parts: Vec<std::sync::Mutex<&mut [bool]>> = starts.chunks_mut(PRE_CHUNK).map(std::sync::Mutex::new).collect();
     let tex = std::sync::Mutex::new(tex);
     let problems = std::sync::Mutex::new(None);
-    let rows = std::sync::Mutex::new(None);
     let pass_of = std::sync::Mutex::new(None);
     crate::crew::run(2 + parts.len(), &|k| {
         match k {
             0 => *problems.lock().expect("the prompts' chunk") = Some(crate::prompts::prepare(prims, &mut tex.lock().expect("the textures' chunk"))),
             1 => {
-                *rows.lock().expect("the rows' chunk") = Some(full_width(prims));
                 *pass_of.lock().expect("the passes' chunk") = Some(match passes {
                     Some(ranges) => {
                         let mut of = vec![None; prims.len()];
@@ -1182,14 +1218,18 @@ fn prepare(prims: &[(usize, EePrim)], proj: &Projection, cam: &Camera, out: &mut
             }
             _ => {
                 let mut part = parts[k - 2].lock().expect("a chunk of the crew's fill");
+                let mut start = start_parts[k - 2].lock().expect("a chunk of the crew's row starts");
                 for (j, slot) in part.iter_mut().enumerate() {
-                    *slot = pre_of(prims, proj, cam, (k - 2) * PRE_CHUNK + j);
+                    let i = (k - 2) * PRE_CHUNK + j;
+                    *slot = pre_of(prims, proj, cam, i);
+                    start[j] = row_start(&prims[i].1);
                 }
             }
         }
     });
+    drop(start_parts);
     let take = |what: &str| format!("the {what} chunk ran");
-    (problems.into_inner().expect("lock").expect(&take("prompts")), rows.into_inner().expect("lock").expect(&take("rows")), pass_of.into_inner().expect("lock").expect(&take("passes")))
+    (problems.into_inner().expect("lock").expect(&take("prompts")), full_width(prims, &starts), pass_of.into_inner().expect("lock").expect(&take("passes")))
 }
 
 /// `Pre` of primitive `i` (`prepare`).
@@ -1277,6 +1317,11 @@ fn tri_state(p: &EePrim, screen: bool, flat: bool, full: bool, swapped: Option<u
             _ => return Err(format!("EE triangle: TEST {t:#x}")),
         },
     };
+    // A 2D primitive whose alpha test is NEVER with AFAIL FB_ONLY (the game's screen effects: the whole picture added to itself or
+    // a copy of it blitted over it) writes every pixel's colour and alpha without a depth: the passing-pixels draw of set 0
+    // (ALWAYS: no depth write in 2D, the same colour and alpha write mask) does exactly that in one draw, where the set 256 + 1024
+    // drew the picture twice (its passing draw discarding every pixel it shaded, then its failing draw writing them).
+    let set = if screen && set == 256 + 1024 { 0 } else { set };
     // A texture's function (TEX0 TCC and TFX, `Materials::texture_function`): the set + 2048 for TCC 0, + 4096 x TFX for
     // HIGHLIGHT and HIGHLIGHT2 (DECAL is MODULATE with the vertex colour 0x80: `tri_verts`).
     let set = if p.prim & 0x10 == 0 { set } else { set | ((p.tex0 >> 34 & 1 == 0) as u16) << 11 | match p.tex0 >> 35 & 3 { t @ 2..=3 => (t as u16 - 1) << 12, _ => 0 } };
@@ -1775,6 +1820,8 @@ pub(crate) fn build(prims: &[(usize, EePrim)], transfers: &[crate::mobies::Trans
     // The frame's text laid out in the vector font before its letters are drawn (`prompts::prepare`), each primitive's row and
     // pass, beside it.
     let (problems, rows, pass_of) = prepare(prims, proj, cam, &mut pre, tex, water.map(|(ranges, _)| ranges));
+    // The frame's primitives as they are, which the iterators below shadow.
+    let prims_all = prims;
     let mut triangles = 0;
     let mut skipped: Vec<(String, usize)> = Vec::new();
     let mut skip = |why: String| match skipped.iter_mut().find(|(w, _)| *w == why) {
@@ -1832,7 +1879,8 @@ pub(crate) fn build(prims: &[(usize, EePrim)], transfers: &[crate::mobies::Trans
             }
         }
         match own.next() {
-            Some((i, _)) if hidden.contains(&i) => continue,
+            // (a frame with no prompt hides none: its 25,000 primitives are not looked up in the set)
+            Some((i, _)) if !hidden.is_empty() && hidden.contains(&i) => continue,
             Some((i, (at, p))) => {
                 last_at = *at;
                 return Some((*at, Ok((Held::Frame(p), rows[i], Some(i)))));
@@ -1874,7 +1922,7 @@ pub(crate) fn build(prims: &[(usize, EePrim)], transfers: &[crate::mobies::Trans
             }
             let rgba = if p.prim & 8 != 0 { [0, 1, 2, 3].map(|k| (a.rgba[k] as f32 + (b.rgba[k] as f32 - a.rgba[k] as f32) * t) as u8) } else { b.rgba };
             let corner = |d: f64| crate::effects::GsVertex { x: x as f64 + d + xo, y: y as f64 + d + yo, rgba, ..b };
-            Some((at, Ok((Held::Made(Box::new(EePrim { prim: p.prim & !7 | 6, verts: crate::mobies::Verts::new(&[corner(-0.5), corner(0.5)]), ..(*p).clone() })), false, None))))
+            Some((at, Ok((Held::Made(Box::new(p.with(crate::mobies::Verts::new(&[corner(-0.5), corner(0.5)]), |s| s.prim = s.prim & !7 | 6))), false, None))))
         }));
     });
     // The water reflections: the triangles of the plane, and the pass being read (its index among `water`'s ranges), where it
@@ -1883,6 +1931,9 @@ pub(crate) fn build(prims: &[(usize, EePrim)], transfers: &[crate::mobies::Trans
     let mut in_pass: Option<(usize, usize, u32)> = None;
     // Set before the frame is built (`mobies::dump_field`).
     let dump = crate::mobies::eedump();
+    // What the last primitive that went into the last draw step said (`Fast`): the next primitive of the same GS state at the same
+    // place goes into that step without the state being worked out again.
+    let mut fast: Option<Fast> = None;
     for (at, p) in prims {
         // A pass's last primitive read: its triangles of the plane drawn again with the reflection, after it.
         let pass = match (&p, water) {
@@ -1900,6 +1951,10 @@ pub(crate) fn build(prims: &[(usize, EePrim)], transfers: &[crate::mobies::Trans
         let (p, wide_row, index) = match p {
             Ok((p, row, index)) => (p, row, index),
             Err(t) => {
+                fast = None;
+                // Defensive only: nothing writes the GS memory (`tex.gsm`) during `build` (a frame's uploads are queued after it is
+                // drawn), so a transfer item leaves every memoised state as it was.
+                memo = None;
                 // The pages put back: each a sprite of the grabbed picture over the same place, its colour alone (PSMCT24 leaves the
                 // frame's alpha), every pixel copied (TEST NEVER: the failing pixels write the colour only).
                 match t.main_pages() {
@@ -1942,6 +1997,32 @@ pub(crate) fn build(prims: &[(usize, EePrim)], transfers: &[crate::mobies::Trans
         if dump {
             eprintln!("EE at {at}: PRIM {:#x} FRAME {:#x} TEST {:#x} ALPHA {:#x} TEX0 {:#x} TEX1 {:#x} XYO {:#x} SCISSOR {:#x} verts {:?}", p.prim, p.frame, p.test, p.alpha, p.tex0, p.tex1, p.xyoffset, p.scissor, p.verts.iter().map(|v| (v.x, v.y, v.z, v.rgba, v.u, v.v, v.s, v.t, v.q)).collect::<Vec<_>>());
         }
+        if let (Some(f), Some(i)) = (&fast, index)
+            && f.at == at
+            && f.row == wide_row
+            && !dump
+            && pick.is_none()
+            && same_gs(&prims_all[f.index].1, p)
+            && let Some(Pre { screen: false, flat: false, world: Some((w, size)), .. }) = pre[i].as_ref()
+            && *size == f.size
+            && let Some((a, Raw::Draw(d, ..))) = raw.last_mut()
+            && *a == at
+            && let Some((k, r)) = d.last_mut()
+            && *k == f.key
+        {
+            triangles += 1;
+            // A translucent layer's triangle of the water plane, as the general path takes it below.
+            if let (Some(_), Some((_, plane))) = (in_pass, water)
+                && f.main
+                && let Some(op) = crate::reflections::opacity(p)
+                && plane.holds([w[0].pos, w[1].pos, w[2].pos])
+            {
+                water_verts.extend(w.iter().zip(p.verts.iter()).map(|(v, g)| ObjVertex { f: op.of(g), ..*v }));
+            }
+            runs.grow(r, w);
+            continue;
+        }
+        fast = None;
         let t = p.test;
         let (ate, atst, afail, date, datm, zte, ztst) = (t & 1, t >> 1 & 7, t >> 12 & 3, t >> 14 & 1, t >> 15 & 1, t >> 16 & 1, t >> 17 & 3);
         let (fbp, fbmsk) = (p.frame & 0x1ff, (p.frame >> 32) as u32);
@@ -2099,6 +2180,24 @@ pub(crate) fn build(prims: &[(usize, EePrim)], transfers: &[crate::mobies::Trans
                             _ => d.push((key, runs.run(tri))),
                         },
                         _ => raw.push((at, Raw::Draw(vec![(key, runs.run(tri))], set, screen, flat, target, snap, scissor))),
+                    }
+                    if let Some(i) = index
+                        && !swapped
+                        && !screen
+                        && !flat
+                        && snap.is_none()
+                        && (3..=5).contains(&ty)
+                        && pick.is_none()
+                        && crate::prompts::never_swapped(p)
+                    {
+                        let st = match (&memo, &scratch) {
+                            (Some(m), _) => &m.1,
+                            (_, Some(s)) => s,
+                            _ => unreachable!("the state was made above"),
+                        };
+                        if st.map.is_none() {
+                            fast = Some(Fast { index: i, at, row: wide_row, key, size: st.size, main: target == MAIN });
+                        }
                     }
                 }
                 Err(why) => skip(why),

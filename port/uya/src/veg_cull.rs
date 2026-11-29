@@ -70,7 +70,6 @@ struct Buffers {
     input: wgpu::Buffer,
     state: wgpu::Buffer,
     packed: wgpu::Buffer,
-    sizes: (u64, u64, u64),
 }
 
 /// A frame's cull, as its pictures run it (`Cull::run`): its bind groups, its sizes, and the buffers its bundles draw from.
@@ -123,7 +122,6 @@ pub(crate) struct Cull {
     hiz_layout: wgpu::BindGroupLayout,
     chunk_layout: wgpu::BindGroupLayout,
     hiz: std::sync::Mutex<Option<HiZ>>,
-    sets: std::sync::Mutex<Vec<Option<Buffers>>>,
 }
 
 const SHADER: &str = r#"
@@ -338,13 +336,12 @@ impl Cull {
             hiz_layout,
             chunk_layout,
             hiz: std::sync::Mutex::new(None),
-            sets: std::sync::Mutex::new(Vec::new()),
         }
     }
 
     /// Frame set `set`'s cull for the frame's drawn instances (`spheres`, by slot) and lists, its corners from each chunk's
     /// `corners`; the view the frame's pictures write (`view`) is the one the cull projects with.
-    pub fn frame(&self, device: &wgpu::Device, queue: &wgpu::Queue, set: usize, view: &wgpu::Buffer, spheres: &[Sphere], lists: &Lists, corners: &[Option<wgpu::Buffer>]) -> Result<FrameCull, String> {
+    pub fn frame(&self, device: &wgpu::Device, queue: &wgpu::Queue, _set: usize, view: &wgpu::Buffer, spheres: &[Sphere], lists: &Lists, corners: &[Option<wgpu::Buffer>]) -> Result<FrameCull, String> {
         let (slots, items, nlists) = (spheres.len() as u32, lists.pieces.len() as u32, lists.lists.len() as u32);
         let blocks = items.div_ceil(256).max(1);
         // Each chunk's pieces, by chunk, in their order.
@@ -370,27 +367,19 @@ impl Cull {
         let state_words = at_args + 5 * nlists;
         let packed_words: u64 = lists.pieces.iter().map(|p| p.count as u64).sum::<u64>().max(1);
         let params = Params { slots, items, lists: nlists, blocks, at_items, at_lists, at_chunks, at_offsets, at_blocks, at_args, pad: [0; 2] };
-        let mut sets = self.sets.lock().map_err(|_| "native: the vegetation cull's buffers' lock is poisoned")?;
-        if sets.len() <= set {
-            sets.resize_with(set + 1, || None);
-        }
+        // New buffers every frame: a picture between two frames runs this frame's cull when it is submitted, which can be after
+        // the frames that followed it were built. Buffers kept per frame set and written again by a later frame (the same set
+        // every `native::SETS` frames) were rewritten under such a picture, whose lists and indirect draws then read the later
+        // frame's words (a wide view on a large picture: the GPU faulted, the device was lost and every buffer after it was
+        // "invalid"). The frame's bundles and bind groups keep these alive until its last picture is done.
         let need = ((input.len() as u64 * 16).max(16), state_words as u64 * 4, packed_words * 4);
-        let b = match sets[set].take() {
-            Some(b) if b.sizes.0 >= need.0 && b.sizes.1 >= need.1 && b.sizes.2 >= need.2 => b,
-            old => {
-                // A half more than this frame needs, so a few more instances drawn do not make them again.
-                let grow = |n: u64, had: u64| (n + n / 2).max(had).next_multiple_of(256);
-                let had = old.as_ref().map_or((0, 0, 0), |b| b.sizes);
-                let sizes = (grow(need.0, had.0), grow(need.1, had.1), grow(need.2, had.2));
-                let buffer = |label, size, usage| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false });
-                Buffers {
-                    params: buffer("vegetation cull params", std::mem::size_of::<Params>() as u64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST),
-                    input: buffer("vegetation cull input", sizes.0, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST),
-                    state: buffer("vegetation cull state", sizes.1, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT),
-                    packed: buffer("vegetation packed corners", sizes.2, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDEX),
-                    sizes,
-                }
-            }
+        let sizes = (need.0.next_multiple_of(256), need.1.next_multiple_of(256), need.2.next_multiple_of(256));
+        let buffer = |label, size, usage| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false });
+        let b = Buffers {
+            params: buffer("vegetation cull params", std::mem::size_of::<Params>() as u64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST),
+            input: buffer("vegetation cull input", sizes.0, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST),
+            state: buffer("vegetation cull state", sizes.1, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT),
+            packed: buffer("vegetation packed corners", sizes.2, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDEX),
         };
         queue.write_buffer(&b.params, 0, bytemuck::bytes_of(&params));
         if !input.is_empty() {
@@ -422,7 +411,6 @@ impl Cull {
             chunks.push((g, n));
         }
         let fc = FrameCull { group, chunks, slots, lists: nlists, blocks, packed: b.packed.clone(), state: b.state.clone(), at_args: at_args as u64 * 4, corners: packed_words };
-        sets[set] = Some(b);
         Ok(fc)
     }
 

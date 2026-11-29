@@ -1006,11 +1006,13 @@ fn f4a2200(c: &mut Cpu, k: F, wide: bool, n: &mut [u64; N]) {
                 lqc2(c, 19, (r[AT] as u32).wrapping_add(0x000000a0));
                 {
                     let (a, b) = c.rd128((r[AT] as u32).wrapping_add(0x000000b0));
-                    let (hh, vv) = if wide { (c.widen(a as u32), c.fov((a >> 32) as u32)) } else { (a as u32, (a >> 32) as u32) };
-                    c.vf[20] = [hh, vv, b as u32, (b >> 32) as u32];
+                    c.vf[20] = if wide { c.cull_view(a, b) } else { [a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32] };
                 }
                 lqc2(c, 21, (r[AT] as u32).wrapping_add(0x000001e0));
                 lqc2(c, 22, (r[AT] as u32).wrapping_add(0x000001f0));
+                if wide {
+                    c.vf[22] = c.open_frustum(c.vf[22], c.vf[20][0], c.vf[20][1]);
+                }
                 lqc2(c, 23, (r[AT] as u32).wrapping_add(0x00000200));
                 r[AT] = 0x000000003a800000;
                 qmtc2(c, 1, (r[AT], h[AT]));

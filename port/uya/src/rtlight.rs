@@ -209,7 +209,8 @@ fn seen(p: vec3<f32>) -> Surface {
 "#;
 
 /// The bounce's and the occlusion's rays (`light`): into `gi` (the bounce's light and the occlusion) and `geo` (the normal and
-/// the view depth; w 0 where the picture shows the sky), half the picture's size.
+/// the view depth; w 0 where the picture shows the sky or the fog hides the pixel wholly, which every reader takes as no data),
+/// half the picture's size.
 const TRACE: &str = r#"
 // The most light one ray brings (per colour channel; the bounce is the mean of the pixel's rays).
 const FIREFLY: f32 = 0.9;
@@ -315,6 +316,12 @@ fn drawn_hit(o: vec3<f32>, d: vec3<f32>, tmax: f32, w0: f32, spread: f32) -> Sur
         return;
     }
     let p = world(vec2<f32>(q) + vec2<f32>(0.5), d);
+    // A pixel the fog hides wholly takes neither the bounce nor the shade (`light` multiplies both by the fog's clear share, 0 here): no ray.
+    if (clear_at(dot(p - u.eye.xyz, u.f.xyz)) <= 0.0) {
+        textureStore(gi, id.xy, vec4<f32>(0.0));
+        textureStore(geo, id.xy, vec4<f32>(0.0));
+        return;
+    }
     // The surface's normal from the nearer neighbour on each axis, turned to the eye (as the shade's).
     let pl = world_at(q - vec2<i32>(1, 0));
     let pr = world_at(q + vec2<i32>(1, 0));

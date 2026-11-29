@@ -943,7 +943,7 @@ impl Native {
         let globals = all_globals(iso)?;
         let boot = crate::boot_image(iso)?;
         crate::mobies::note_programs(&boot);
-        let walker = Walker { boot: boot.clone(), gs_carry: None, screen_vu: crate::mobies::ScreenVu::new(), level_vu: crate::mobies::LevelVu::kept(), glyphs: crate::prompts::Glyphs::new(&boot)? };
+        let walker = Walker { boot: boot.clone(), gs_carry: None, screen_vu: crate::mobies::ScreenVu::new(), level_vu: crate::mobies::LevelVu::kept(), glyphs: crate::prompts::Glyphs::new(&boot)?, ee_hint: 0 };
         let fx_micro = uyafmt::prog6::microcode(&boot)?.to_vec();
         crate::pipelines::make(&device, &adapter)?;
         // The shared pipelines, made now (`pipelines.rs`). Vegetation's binding-array layouts depend on the level's materials
@@ -1576,8 +1576,8 @@ impl Native {
         // written when the frame reads it (`GsMemory::settle`).
         self.gsm.settle_over_cap()?;
         std::mem::swap(&mut self.gsm, &mut self.level.as_mut().expect("loaded above").1.ee_textures.gsm);
-        // The frame set this frame builds into: one no frame still drawn again holds (`play` gives each replay up once the
-        // pictures after its frame are drawn).
+        // The frame set this frame builds into: one no replay holds (`play` holds each replay while its frame is on the timeline,
+        // and while a picture recorded from it is not submitted yet).
         let set_wait = std::time::Instant::now();
         let set = loop {
             if let Some(k) = self.sets.iter().position(|s| std::sync::Arc::strong_count(&s.busy) == 1) {
@@ -2101,13 +2101,20 @@ impl Native {
                     n
                 }
                 Err(e) => {
+                    // As a frame with no runs: the world may still draw, and a later frame's camera runs from it.
+                    mo.forget();
                     (moby_objs, moby_prev, moby_lit, moby_draws, moby_ee) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
                     mobies_skipped.push((format!("every run: {e}"), 1));
                     0
                 }
             },
-            _ => {
-                // No moby run to draw: the EE's primitives alone, before the effects or after them.
+            (mo, _) => {
+                // No moby run to draw: the mobies' last frame is forgotten, as a later frame's camera runs from this world frame
+                // (`last_world`), not from the older frame the mobies last ran in; the EE's primitives alone, before the effects
+                // or after them.
+                if let Some(mo) = mo {
+                    mo.forget();
+                }
                 if let Some(crate::mobies::HeldQ::Value(q)) = walk.fx_q {
                     fx_q = Some(q);
                 }
@@ -2812,6 +2819,8 @@ fn ee_draw(device: &wgpu::Device, objects: &crate::objects::Pipelines, size: (u3
     use crate::replay::{Cmd, Enc};
     let Step::Draw { draws, set, screen, flat, target, snap, scissor } = step else { return Err("native: an EE step that is not a draw drawn as one".into()) };
     let [x0, y0, x1, y1] = *scissor;
+    // Only a GS blend (`Blend::Gs`) reads the copy of the buffer drawn into as its destination (`Pipelines::draw_with`).
+    let gs_blend = draws.iter().any(|d| matches!(d.key.5, crate::objects::Blend::Gs(..)));
     if snap.is_some() || *target != MAIN {
         rec.end();
     }
@@ -2819,14 +2828,14 @@ fn ee_draw(device: &wgpu::Device, objects: &crate::objects::Pipelines, size: (u3
         rec.outside(Cmd::Downsample(tx.main_gs.clone(), tx.main_gs_map));
     } else if let Some(b) = snap {
         if *b == MAIN {
-            rec.outside(Cmd::CopyPicture(tx.main_snap.clone(), crate::dlss::unavailable().is_none().then(|| tx.main_dst.clone())));
+            rec.outside(Cmd::CopyPicture(tx.main_snap.clone(), (gs_blend && crate::dlss::unavailable().is_none()).then(|| tx.main_dst.clone())));
         } else {
             let t = &tx.targets[b];
             rec.outside(Cmd::Copy(t.tex.clone(), t.snap.clone().expect("an EE target drawn into this frame is live (`EeTextures::target`)"), t.size));
         }
     }
     // A GS blend's destination: the copy of the buffer drawn into.
-    let dst = (*snap == Some(*target)).then(|| {
+    let dst = (gs_blend && *snap == Some(*target)).then(|| {
         // The main picture's copy for a GS blend: `main_dst`, or on a GPU that cannot run DLSS `main_snap`, the same copy
         // (`replay::Cmd::CopyPicture`).
         let view = if *target == MAIN { if crate::dlss::unavailable().is_none() { &tx.main_dst } else { &tx.main_snap }.create_view(&Default::default()) } else { tx.targets[target].snap.as_ref().expect("an EE target drawn into this frame is live (`EeTextures::target`)").create_view(&Default::default()) };
@@ -3012,6 +3021,10 @@ pub(crate) struct Walker {
     /// what a skipped one would have.
     level_vu: crate::mobies::LevelVu,
     glyphs: crate::prompts::Glyphs,
+    /// The EE primitives of the last level frame walked: the room a level frame's walk list is given when it comes with none or with a smaller spare (the
+    /// renderer has not yet handed back the frame before's, which it is still drawing), so that the list does not grow by doubling
+    /// each time (9 MB of 330-byte primitives a frame on Marcadia, copied at each doubling: a tenth of the walk's time).
+    ee_hint: usize,
 }
 
 /// A frame walked (`Walker::walk`).
@@ -3023,7 +3036,8 @@ pub(crate) enum Walked {
 
 impl Walker {
     /// The frame's walk, its primitives in `buf` (emptied first: the room of a frame drawn before).
-    pub(crate) fn walk(&mut self, jobs: &crate::jobs::FrameJobs, front_end: bool, buf: Vec<(usize, crate::mobies::EePrim)>) -> Result<Walked, String> {
+    pub(crate) fn walk(&mut self, jobs: &crate::jobs::FrameJobs, front_end: bool, mut buf: Vec<(usize, crate::mobies::EePrim)>) -> Result<Walked, String> {
+        buf.clear();
         crate::mobies::dump_field(jobs.field);
         let start = self.gs_carry.map(|(f, c)| if f + 1 == jobs.field { c } else { c.after_gap() });
         let walked = if front_end {
@@ -3047,6 +3061,8 @@ impl Walker {
             }
             // A walk that stops on its moby chain is made again without it, from the same VU1 and VIF1; one that stops then too
             // leaves them as they were.
+            // Room for the frame's primitives at the last level frame's count: a front end's frame has none to carry.
+            buf.reserve(self.ee_hint);
             let kept = self.level_vu.clone();
             let (w, why) = match crate::mobies::walk_into(jobs, &self.boot, true, start, buf, &mut self.level_vu) {
                 Ok(w) => (w, None),
@@ -3062,6 +3078,7 @@ impl Walker {
                 }
             };
             self.gs_carry = Some((jobs.field, w.gs_end));
+            self.ee_hint = w.ee.len() + w.ee.len() / 8;
             Walked::Level(w, why)
         };
         Ok(walked)

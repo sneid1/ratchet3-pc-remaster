@@ -21,7 +21,7 @@
 //!   and the sun's colour. The beams add to the picture; the frame's
 //!   alpha byte (which the glow reads) is kept. A sun behind the eye gives none.
 //!
-//! Low marches 32 points a pixel at half the picture's height, High 64 at the picture's own size. It is a command of the frame's
+//! Low marches 32 points a pixel, High 64, both at half the picture's size (the beams are soft: the apply pass samples them bilinearly). It is a command of the frame's
 //! recorded list (`replay::Cmd::Shafts`), so a picture drawn between two frames has its own beams from its own camera.
 
 const SHADER: &str = r#"
@@ -198,7 +198,7 @@ impl Shafts {
         }
         let ndc = [dot(s, r) / ahead / cam.tan[0], dot(s, up) / ahead / cam.tan[1]];
         let (beams_size, samples, decay) = match q {
-            2 => (size, 64.0, 0.97),
+            2 => (((size.0 + 1) / 2, (size.1 + 1) / 2), 64.0, 0.97),
             _ => (((size.0 + 1) / 2, (size.1 + 1) / 2), 32.0, 0.94),
         };
         let mut target = self.target.lock().expect("the light shafts' target");

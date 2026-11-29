@@ -749,10 +749,12 @@ fn f45e810(c: &mut Cpu, k: F, wide: bool, n: &mut [u64; N]) {
     // `fov` (`VIEW_LOADS`), as the translation's load.
     {
         let (a, b) = c.rd128(ad(c.r[V0], 0xb0));
-        let (h, v) = if wide { (c.widen(a as u32), c.fov((a >> 32) as u32)) } else { (a as u32, (a >> 32) as u32) };
-        c.vf[26] = [h, v, b as u32, (b >> 32) as u32];
+        c.vf[26] = if wide { c.cull_view(a, b) } else { [a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32] };
     }
     lqc2(c, 27, ad(c.r[V0], 0x1f0));
+    if wide {
+        c.vf[27] = c.open_frustum(c.vf[27], c.vf[26][0], c.vf[26][1]);
+    }
     lqc2(c, 25, k.gp(c, gp, 0x45_e864));
     c.r[S3] = sx(c.rd32(k.gp(c, gp, 0x45_e868)));
     c.r[AT] = 0x4480_0000;

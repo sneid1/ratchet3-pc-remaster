@@ -1,7 +1,7 @@
 //! The game's movies, played into the emulated machine's headless capture (`uyaref frames --movies`, `uyaref sndcheck --movies`).
 //! The movie player (front end 0x3afaa8) is a host stub in the oracle (rc3/movie.rs) that calls the service attached here with
-//! the player's arguments: a0 = the PSS stream's disc sector, a1 = its length in bytes, a2 = the language (rac-engine
-//! `track_for_language`), t0 = 1 for the attract movie at boot. The service plays the PSS with the port's decoders (`uya::mpeg`:
+//! the player's arguments: a0 = the PSS stream's disc sector, a1 = its length in bytes, a3 = the language byte 0x143A07,
+//! the sound track's number, t0 = 1 for the attract movie at boot. The service plays the PSS with the port's decoders (`uya::mpeg`:
 //! program stream, MPEG-2 video, the SShd/SSbd ADPCM track): every `every`-th picture goes to `<out>/mNN_fFFFFF.png`, the 48 kHz
 //! stereo audio to the run's WAV (`record.rs` takes it with `take_audio`), placed at the audio's own presentation time against
 //! the first picture. The movie runs on its own clock while the game waits in the player, as on the console. The press script

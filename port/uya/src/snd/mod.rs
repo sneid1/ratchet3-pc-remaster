@@ -50,9 +50,12 @@ pub(crate) fn log_on() -> bool {
 }
 
 /// UYA_SNDWATCH=1 (an instrument, off by default on the player's word, 25 November 2026: "turn the census thing and other debug
-/// stuff off"): the three short lines that hunt the plasma whip's repeating sound without UYA_SNDLOG's every command: a held
+/// stuff off"): the short lines that hunt the plasma whip's repeating sound without UYA_SNDLOG's every command: a held
 /// weapon sound the game starts again right after it ended and why it ended (`Ended`), a weapon sound started again and again
-/// (`weapon_start`), a looping voice sounding for 20 s and whose it is (`voice_census`).
+/// (`weapon_start`, with the command list of a weapon sound at its first start), a looping voice sounding for 20 s and whose it
+/// is (`voice_census`); and the census of the live sounds (every half second the voices and sounds, every 10 s each bank's and
+/// each long-lived or crowded sound's, `bank_census`) and a sound call of the game's that keeps the engine for 50 ms or more
+/// (`Engine::call`).
 pub(crate) fn watch_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("UYA_SNDWATCH").is_some())
@@ -398,6 +401,9 @@ impl Engine {
                 }
                 let Some(v) = victim else { return Ok(0) };
                 if (def.flags & 0x10 == 0 || p.volmult <= self.insts[v].volmult) && def.flags & 0x20 == 0 {
+                    if log_on() {
+                        println!("snd: tick {}: bank {bank} sound {sound} not started: {} already playing (its polyphony)", self.ticks, same.len());
+                    }
                     return Ok(0);
                 }
                 let h = self.insts[v].handle;
@@ -467,6 +473,16 @@ impl Engine {
                 );
             }
         }
+        if log_on() {
+            println!(
+                "snd: tick {}: sound {handle:#x} starts: bank {bank} (SBlk id {:#x}) sound {sound}, flags {:#x}, polyphony {}, {} commands, volume {vol}, pan {pan_base}, volmult {volmult:#x}",
+                self.ticks,
+                self.banks[bi].bank.id,
+                def.flags,
+                def.polyphony,
+                def.cmds.len()
+            );
+        }
         self.insts.push(inst);
         let k = self.insts.len() - 1;
         // The commands whose delay has come run now.
@@ -483,6 +499,9 @@ impl Engine {
             if !self.insts[k].voices.is_empty() {
                 self.gone.insert(h, (bi, sound, self.ticks, "its commands ended as it started".to_string()));
             }
+            if log_on() {
+                println!("snd: tick {}: sound {h:#x} ends as it started (its commands ended at once; {} voices left to fade)", self.ticks, self.insts[k].voices.len());
+            }
             self.insts.remove(k);
             self.lfo_unlist(h);
             return Ok(0);
@@ -496,10 +515,27 @@ impl Engine {
         let ci = self.insts[k].cmd as usize;
         let cmd = self.banks[bi].bank.sounds[si].cmds[ci];
         let count = self.banks[bi].bank.sounds[si].cmds.len() as i32;
+        if log_on() {
+            println!(
+                "snd: tick {}: sound {:#x} (bank {} sound {si}) runs command {ci} of {count}: type {} args {:02x?} delay {}",
+                self.ticks,
+                self.insts[k].handle,
+                bi + 1,
+                cmd.ty,
+                cmd.arg,
+                cmd.delay
+            );
+        }
         let extra = match self.run_cmd(k, cmd, ci)? {
-            None => return Ok(true),
+            None => {
+                if log_on() {
+                    println!("snd: tick {}: sound {:#x}: command {ci} ends the sound", self.ticks, self.insts[k].handle);
+                }
+                return Ok(true);
+            }
             Some(extra) => extra,
         };
+        let ticks = self.ticks;
         let inst = &mut self.insts[k];
         if let Some((n, jump)) = inst.skip {
             if n == 1 {
@@ -512,9 +548,15 @@ impl Engine {
         inst.cmd += 1;
         if inst.cmd > count - 1 {
             inst.cmd = -1;
+            if log_on() {
+                println!("snd: tick {ticks}: sound {:#x}: its commands are done ({} voices, {} children still sounding)", inst.handle, inst.voices.len(), inst.children.len());
+            }
             return Ok(inst.voices.is_empty() && inst.children.is_empty());
         }
         inst.timer = self.banks[bi].bank.sounds[si].cmds[inst.cmd as usize].delay as i32 + extra;
+        if log_on() && inst.cmd as usize != ci + 1 {
+            println!("snd: tick {ticks}: sound {:#x}: jumps from command {ci} to command {} (in {} ticks)", inst.handle, inst.cmd, inst.timer);
+        }
         Ok(false)
     }
 
@@ -713,6 +755,15 @@ impl Engine {
         let handle = self.insts[k].handle;
         let mut v = Voice::new(pcm, tone, handle, priority, self.ticks, tone_volume, tone_pan);
         self.set_voice(k, &mut v);
+        if log_on() {
+            println!(
+                "snd: tick {}: voice {vi} starts for sound {handle:#x} (bank {} sound {si}): tone +{off:#x}, sample {:#x}, {}, priority {priority}",
+                self.ticks,
+                bi + 1,
+                tone.sample,
+                if v.loops() { "looping" } else { "one-shot" }
+            );
+        }
         self.voices[vi] = Some(v);
         self.insts[k].voices.push(vi);
         Ok(())
@@ -1041,6 +1092,9 @@ impl Engine {
 
     fn release_voices(&mut self, k: usize, kill: bool) {
         for vi in std::mem::take(&mut self.insts[k].voices) {
+            if log_on() {
+                println!("snd: tick {}: voice {vi} of sound {:#x} {}", self.ticks, self.insts[k].handle, if kill { "stopped at once" } else { "let go (fading)" });
+            }
             if kill {
                 self.voices[vi] = None;
             } else if let Some(v) = self.voices[vi].as_mut() {
@@ -1085,6 +1139,20 @@ impl Engine {
         let (bi, si) = (self.insts[k].bank, self.insts[k].sound);
         let cmds = &self.banks[bi].bank.sounds[si].cmds;
         let release = cmds.iter().position(|c| c.ty == 43).filter(|&j| j != cmds.len() - 1);
+        if log_on() {
+            println!(
+                "snd: tick {}: sound {handle:#x} (bank {} sound {si}) {} after {} ticks, {} voices; {}",
+                self.ticks,
+                bi + 1,
+                if kill { "stopped at once" } else { "let go" },
+                self.ticks - self.insts[k].born,
+                self.insts[k].voices.len(),
+                match release {
+                    Some(j) if !kill => format!("runs its release section from command {}", j + 1),
+                    _ => "no release section".to_string(),
+                }
+            );
+        }
         self.release_voices(k, kill);
         match release {
             Some(j) if !kill => {
@@ -1275,8 +1343,12 @@ impl Engine {
                 }
             }
         }
-        for v in self.voices.iter_mut() {
-            if v.as_ref().is_some_and(|x| !x.active) {
+        let ticks = self.ticks;
+        for (vi, v) in self.voices.iter_mut().enumerate() {
+            if let Some(x) = v.as_ref().filter(|x| !x.active) {
+                if log_on() {
+                    println!("snd: tick {ticks}: voice {vi} of sound {:#x} fell silent after {} ticks", x.owner, ticks - x.born);
+                }
                 *v = None;
             }
         }
@@ -1284,6 +1356,16 @@ impl Engine {
         self.reverb.tick();
         if self.ticks % 240 == 0 && watch_on() {
             self.voice_census();
+        }
+        if self.ticks % 2400 == 0 && watch_on() {
+            self.bank_census();
+        }
+        if self.ticks % 120 == 0 && watch_on() {
+            let live = self.voices.iter().flatten().filter(|v| v.active).count();
+            let looping = self.voices.iter().flatten().filter(|v| v.active && v.loops()).count();
+            let weapon = self.insts.iter().filter(|i| self.banks[i.bank].bank.id == WEAPON_BANK).count();
+            let orphan = self.voices.iter().flatten().filter(|v| v.active && !stream::is_stream(v.owner) && !self.insts.iter().any(|i| i.handle == v.owner)).count();
+            println!("sound: tick {}: {live} voices sounding, {looping} looping, {} sounds ({weapon} of the weapon bank), {orphan} voices of no sound", self.ticks, self.insts.len());
         }
         if self.ticks % 4 == 0 {
             self.duck_tick();
@@ -1317,15 +1399,18 @@ impl Engine {
             return;
         }
         let ticks = self.ticks;
+        let first = !self.starts.contains_key(&(bi, sound));
         let (at, told) = self.starts.entry((bi, sound)).or_insert((Vec::new(), 0));
         at.retain(|&t| ticks - t <= 720);
         at.push(ticks);
         let gaps: Vec<u64> = at.windows(2).map(|w| w[1] - w[0]).collect();
-        if at.len() < 4 || gaps.iter().any(|&g| g < 30) || (*told != 0 && ticks - *told < 2400) || self.census_told >= CENSUS_TOLD {
+        if !first && (at.len() < 4 || gaps.iter().any(|&g| g < 30) || (*told != 0 && ticks - *told < 2400) || self.census_told >= CENSUS_TOLD) {
             return;
         }
-        *told = ticks;
-        self.census_told += 1;
+        if !first {
+            *told = ticks;
+            self.census_told += 1;
+        }
         let b = &self.banks[bi].bank;
         let cmds: Vec<String> = b.sounds[sound]
             .cmds
@@ -1339,14 +1424,56 @@ impl Engine {
             })
             .collect();
         println!(
-            "sound: tick {ticks}: weapon bank {} sound {sound} started {} times in {} ticks, {gaps:?} apart; flags {:#x}, polyphony {}: {}",
+            "sound: tick {ticks}: weapon bank {} sound {sound} {} {} times in {} ticks, {gaps:?} apart; flags {:#x}, polyphony {}: {}",
             bi + 1,
+            if first { "first start, listed;" } else { "started" },
             gaps.len() + 1,
             ticks - at[0],
             b.sounds[sound].flags,
             b.sounds[sound].polyphony,
             cmds.join(" ")
         );
+    }
+
+    /// Every 10 s (UYA_SNDWATCH): the live sounds of each bank (how many have no voice left, the oldest's age), and, for each sound
+    /// that has lived 20 s or has 4 or more instances alive, its command list, where its instances are in it and what they hold.
+    fn bank_census(&self) {
+        let ticks = self.ticks;
+        let mut banks: std::collections::BTreeMap<usize, (usize, usize, u64)> = std::collections::BTreeMap::new();
+        let mut sounds: std::collections::BTreeMap<(usize, usize), Vec<usize>> = std::collections::BTreeMap::new();
+        for (k, i) in self.insts.iter().enumerate() {
+            let e = banks.entry(i.bank).or_insert((0, 0, 0));
+            e.0 += 1;
+            e.1 += usize::from(i.voices.is_empty());
+            e.2 = e.2.max(ticks - i.born);
+            sounds.entry((i.bank, i.sound)).or_default().push(k);
+        }
+        let list: Vec<String> = banks.iter().map(|(b, (n, none, age))| format!("bank {} (SBlk id {:#x}) {n} live, {none} without a voice, oldest {} s", b + 1, self.banks[*b].bank.id, age / 240)).collect();
+        println!("sound: tick {ticks}: live sounds {}: {}", self.insts.len(), list.join("; "));
+        for ((b, s), ks) in sounds.iter().filter(|(_, ks)| ks.len() >= 4 || ks.iter().any(|&k| ticks - self.insts[k].born >= 4800)).take(8) {
+            let def = &self.banks[*b].bank.sounds[*s];
+            let cmds: Vec<String> = def.cmds.iter().map(|c| format!("{}/{}", c.ty, c.delay)).collect();
+            let oldest = ks.iter().map(|&k| &self.insts[k]).min_by_key(|i| i.born).expect("an instance");
+            println!(
+                "sound: tick {ticks}: bank {} sound {s}: {} alive; flags {:#x} polyphony {} cmds [{}]; the oldest {:#x}: {} s old, cmd {} of {} timer {}, {} voices, {} children, let go {}, paused {}, stopping {}, game last changed it {} ticks ago",
+                b + 1,
+                ks.len(),
+                def.flags,
+                def.polyphony,
+                cmds.join(" "),
+                oldest.handle,
+                (ticks - oldest.born) / 240,
+                oldest.cmd,
+                def.cmds.len(),
+                oldest.timer,
+                oldest.voices.len(),
+                oldest.children.len(),
+                oldest.let_go,
+                oldest.paused,
+                oldest.stopping,
+                if oldest.held == 0 { 0 } else { ticks - oldest.held }
+            );
+        }
     }
 
     /// Once a second: a looping voice that has sounded for 20 s or more is told once, with its sound (playing, or how it ended).
@@ -1385,6 +1512,19 @@ impl Engine {
     /// (changed within the last field, playing for over half a second), with why it ended (`Inst::end`, else `default`); and
     /// for the census of long voices (`gone`) if voices of its still sound.
     fn note_end(&mut self, k: usize, default: &str) {
+        if log_on() {
+            let i = &self.insts[k];
+            println!(
+                "snd: tick {}: sound {:#x} (bank {} sound {}) ends after {} ticks: {} ({} voices still fading)",
+                self.ticks,
+                i.handle,
+                i.bank + 1,
+                i.sound,
+                self.ticks - i.born,
+                i.end.as_deref().unwrap_or(default),
+                i.voices.len()
+            );
+        }
         if !watch_on() {
             return;
         }

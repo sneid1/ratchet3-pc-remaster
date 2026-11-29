@@ -7,8 +7,9 @@
 //! - the occluders (`replay::Cmd::Occluders`, into `mask`), after the static world's passes and before the mobies: the frame's
 //!   opaque moby draws (`objects::Pipelines::draw_occluders`, at the places the moby runs draw them, between two frames too)
 //!   into the depth buffer, each writing 0 into a mask cleared to 1, so the occlusion sees the mobies;
-//! - `begin`: the occlusion (`fs_ao`) from that depth, smoothed over 5 x 5 pixels of about the same depth, multiplies the
-//!   picture (`fs_apply`): the static world takes the shade the mobies and itself cast;
+//! - `begin`: the occlusion (`fs_ao`) from that depth at half the picture's size (one value a 2 x 2 block, made at the block's
+//!   first pixel), smoothed over the 3 x 3 values around a pixel whose own pixels are of about its depth (`smoothed`),
+//!   multiplies the picture (`fs_apply`): the static world takes the shade the mobies and itself cast;
 //! - the mobies draw as they do without the option (at the depths their own occluder pass wrote: the same vertices through the
 //!   same vertex shader, so their test passes);
 //! - `mobies`, after the moby runs and before the effects: the same occlusion multiplies the pixels the mask marks (`fs_mobies`),
@@ -57,13 +58,14 @@ fn pos_at(q: vec2<i32>) -> vec3<f32> {
     return view_pos(vec2<f32>(q) + vec2<f32>(0.5), load_d(q));
 }
 
+// Drawn at half the picture's size: the texel at.xy stands for the 2 x 2 pixels from (2 at.xy), whose first pixel it is computed at.
 @fragment fn fs_ao(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
-    let q = vec2<i32>(at.xy);
+    let q = vec2<i32>(at.xy) * 2;
     let d = load_d(q);
     if (d <= 0.0) {
         return vec4<f32>(1.0);
     }
-    let p = view_pos(at.xy, d);
+    let p = view_pos(vec2<f32>(q) + vec2<f32>(0.5), d);
     let pl = pos_at(q - vec2<i32>(1, 0));
     let pr = pos_at(q + vec2<i32>(1, 0));
     let pu = pos_at(q - vec2<i32>(0, 1));
@@ -109,21 +111,38 @@ fn pos_at(q: vec2<i32>) -> vec3<f32> {
     return vec4<f32>(ao, ao, ao, 1.0);
 }
 
-// The occlusion smoothed over the 5 x 5 pixels around of about the same depth.
+// The occlusion smoothed as the full-size occlusion is, over the 5 x 5 pixels around the pixel, from the half-size values (each
+// made at its 2 x 2 block's first pixel, 2t): the 5 x 5 box over the values blended linearly between the pixels they were made
+// at. On each axis a value made 0, 1, 2 or 3 pixels from the pixel weighs 2, 2, 1.5 or 0.5 (`REACH`): from an even pixel the
+// value of its own block and the two beside it (1.5, 2, 1.5), from an odd one the two either side of it and the next two out
+// (0.5, 2, 2, 0.5), so the window is centred on the pixel either way. Each is taken when the pixel it was made at is of about
+// this pixel's depth: a value is weighed by its own surface's depth, so an edge's other side never leaks in. None of about the
+// same depth (a one-pixel wire on a block's second pixel): no shade.
 fn smoothed(q: vec2<i32>) -> f32 {
     let z0 = view_z(load_d(q));
+    let last = (vec2<i32>(u.size.xy) - vec2<i32>(1)) / 2;
+    // The values 3 pixels away or nearer: from (q - 2) / 2 to (q + 3) / 2, rounded down (an arithmetic shift, so the first
+    // pixels' windows start before the picture, clamped to its first block, as the full-size box is clamped to its edge).
+    let lo = (q - vec2<i32>(2)) >> vec2<u32>(1u);
+    let hi = (q + vec2<i32>(3)) >> vec2<u32>(1u);
+    var reach = REACH;
     var sum = 0.0;
     var wsum = 0.0;
-    for (var y = -2; y <= 2; y = y + 1) {
-        for (var x = -2; x <= 2; x = x + 1) {
-            let o = clamp(q + vec2<i32>(x, y), vec2<i32>(0), vec2<i32>(u.size.xy) - vec2<i32>(1));
-            let w = select(0.0, 1.0, abs(view_z(load_d(o)) - z0) < 0.05 * z0);
-            sum = sum + textureLoad(occl, o, 0).r * w;
+    for (var y = lo.y; y <= hi.y; y = y + 1) {
+        let wy = reach[abs(2 * y - q.y)];
+        for (var x = lo.x; x <= hi.x; x = x + 1) {
+            let t = clamp(vec2<i32>(x, y), vec2<i32>(0), last);
+            let w = reach[abs(2 * x - q.x)] * wy * select(0.0, 1.0, abs(view_z(load_d(t * 2)) - z0) < 0.05 * z0);
+            sum = sum + textureLoad(occl, t, 0).r * w;
             wsum = wsum + w;
         }
     }
-    return sum / max(wsum, 1.0);
+    return select(1.0, sum / wsum, wsum > 0.0);
 }
+
+// A half-size value's weight on one axis by its distance in pixels from the pixel (`smoothed`): the 5-pixel box over the
+// linear blend between the values, sum over i in -2..2 of max(0, 1 - |i - d| / 2).
+const REACH = array<f32, 4>(2.0, 2.0, 1.5, 0.5);
 
 @fragment fn fs_apply(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
     let q = vec2<i32>(at.xy);
@@ -225,7 +244,7 @@ impl Ao {
         use wgpu::util::DeviceExt;
         let u = AoU { tan: [cam.tan[0], cam.tan[1], RADIUS, STRENGTH], fog: [fog.near, fog.far, fog.near_f, fog.far_f], size: [size.0 as f32, size.1 as f32, near_far.0, near_far.1], opt: [SAMPLES[level as usize - 1], 0.0, 0.0, 0.0] };
         let ub = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("ambient occlusion"), contents: bytemuck::bytes_of(&u), usage: wgpu::BufferUsages::UNIFORM });
-        let ov = r8(device, "occlusion", size);
+        let ov = r8(device, "occlusion", ((size.0 + 1) / 2, (size.1 + 1) / 2));
         let dv = depth.create_view(&wgpu::TextureViewDescriptor { aspect: wgpu::TextureAspect::DepthOnly, ..Default::default() });
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ambient occlusion"),

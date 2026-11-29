@@ -141,8 +141,11 @@ pub(crate) struct Frame {
     ram: uyart::RamCopy,
     /// Its draw lists still in `ram`, built from it on the walk thread (`walk_ahead`).
     jobs: crate::jobs::Kicked,
+    /// The jobs of the frames before the field's last, whose main-frame read-back (`rtgame::main_read_back`) the walk thread does
+    /// (`walk_ahead`), with the main program it reads by.
+    pub(crate) earlier: Option<(crate::jobs::Kicked, Arc<uyafmt::boot::Boot>)>,
     /// The main frame's pages read back in jobs before these the renderer did not get (`rtgame::main_read_back`).
-    pub(crate) read_back: Vec<u32>,
+    pub(crate) read_back: Vec<rtgame::ReadBack>,
     /// The image transfers into GS memory (`uyart::hw::GsUpload`) of the fields and frames since the last frame the renderer got
     /// that it did not (fields it could not take while the game ran unpaced, frames a field ran before its last, fields of a
     /// hidden memory card message), oldest first; and the frame's own. The native renderer keeps GS memory from them
@@ -489,8 +492,9 @@ impl App {
         // the one before, as this channel held it before the walk had a thread of its own.
         let (tx, rx) = std::sync::mpsc::sync_channel::<Msg>(0);
         let (back_tx, back_rx) = std::sync::mpsc::channel::<uyart::RamCopy>();
-        // Four: the renderer's, its walk thread's, the game thread's spare, and one with the game's read-back thread (`rtgame`).
-        for _ in 0..4 {
+        // Five: the renderer's, its walk thread's, the game thread's spare, and two for the game's read-back thread (`rtgame`), which
+        // keeps a frame's RAM until its pages are walked; the game thread does not wait for it to give one back.
+        for _ in 0..5 {
             back_tx.send(uyart::RamCopy::new()).expect("the channel is open");
         }
         let (iso, height, proxy, kbm) = (self.iso.clone(), h, self.proxy.clone(), input.lock().expect("input lock").kbm.clone());
@@ -771,10 +775,21 @@ pub(crate) static INTEGRATED_720: AtomicBool = AtomicBool::new(false);
 /// The renderer's walk thread: each frame the renderer draws (a field that sends the GS something) walked (`native::Walker`) before
 /// it is handed over, so that its walk is done while the renderer draws the frame before; every other message handed over in its
 /// place among them. Its jobs are built here first, its draw lists read from its RAM copy (`jobs::Kicked`), and handed over
-/// with the walk. `spare`: the primitives' room of the frames drawn, for the next walks.
+/// with the walk. A level's frame that carries the jobs of earlier frames in its field (`Frame::earlier`) has their main-frame
+/// read-back walked here too, from its RAM copy; a front end's frame draws no read-back, so its are not walked.
+/// `spare`: the primitives' room of the frames drawn, for the next walks.
 fn walk_ahead(rx: Receiver<Msg>, out: std::sync::mpsc::SyncSender<(Msg, Option<Result<(crate::jobs::FrameJobs, crate::native::Walked), String>>)>, mut walker: crate::native::Walker, spare: Receiver<Vec<(usize, crate::mobies::EePrim)>>) {
     let mut buf = Vec::new();
     while let Ok(mut msg) = rx.recv() {
+        if let Msg::Field(fr) = &mut msg
+            && !fr.front_end
+            && let Some((jobs, boot)) = fr.earlier.take()
+        {
+            fr.read_back.push(match jobs.into_frame(&fr.ram) {
+                Ok(fj) => rtgame::ReadBack::Pages(rtgame::main_read_back(&fj, &boot)),
+                Err(e) => rtgame::ReadBack::Failed(e),
+            });
+        }
         let walked = match &mut msg {
             Msg::Field(fr) if !(fr.jobs.is_empty() && fr.uploads.is_empty()) => {
                 while let Ok(b) = spare.try_recv() {
@@ -838,6 +853,9 @@ fn render(iso: &str, height: u32, settings: crate::settings::Settings, atlas: &s
     };
     let between = vblank.is_some();
     native.replays = between;
+    // The culls open the view for the camera between two frames's, only when such pictures are drawn (`uycpu::Host::between`).
+    // (Not under UYA_NATIVE_CHECK: the translation, which the units are compared with, does not open the view.)
+    uyart::set_between(between && std::env::var_os("UYA_NATIVE_CHECK").is_none());
     // With the fields paced the presenter submits every frame's world itself, in the frames' order (`Plain`): on the plain path a
     // picture's window copy then goes on the GPU before the next picture's world, never behind it.
     native.defer_world = paced;
@@ -882,6 +900,9 @@ fn render(iso: &str, height: u32, settings: crate::settings::Settings, atlas: &s
     let (t0, mut ns, mut n, mut handed_ns) = (Instant::now(), 0u64, 0u64, 0u64);
     // What the last frame was drawn as (logged when it changes).
     let mut path = "";
+    // The main frame's pages read back for frames that were not drawn as a level's, for the next one that is (a front end's are
+    // dropped, as its frames read nothing back).
+    let mut carried: Vec<u32> = Vec::new();
     while let Ok((msg, walked)) = ahead.recv() {
         let mut fr = match msg {
             Msg::Field(fr) => fr,
@@ -920,6 +941,10 @@ fn render(iso: &str, height: u32, settings: crate::settings::Settings, atlas: &s
                 continue;
             }
         };
+        // The pages the read-back thread and the walk thread read back for the frames the renderer did not get, waited for here, before
+        // the renderer counts itself busy: a backlog there is not the renderer's own time (`build_ms`, the pace, `renderer_held`). A
+        // failed walk stops the game, as it did on the game thread.
+        let read_back = rtgame::resolve(std::mem::take(&mut fr.read_back)).map_err(|e| format!("play: field {}: {e}", fr.field))?;
         let t = Instant::now();
         // Busy with the frame until it is handed to the presenter (`renderer_held`).
         RENDER_BUSY.store(clock(), Ordering::Relaxed);
@@ -928,6 +953,10 @@ fn render(iso: &str, height: u32, settings: crate::settings::Settings, atlas: &s
         // The quit question draws itself on one field in five and sends nothing on the others; drawn as empty frames, those showed
         // the bare world four fields in five, the question flashing over it. The walk thread walks every other (`walk_ahead`).
         let Some(walked) = walked else {
+            // A level's frame's pages wait for the level's next frame drawn (a front end's frame reads none back).
+            if !fr.front_end {
+                carried.extend(read_back);
+            }
             RENDER_BUSY.store(0, Ordering::Relaxed);
             back.send(fr.ram).map_err(|_| "play: the game stopped")?;
             continue;
@@ -967,8 +996,15 @@ fn render(iso: &str, height: u32, settings: crate::settings::Settings, atlas: &s
         // A front end's frame decodes what it draws first where it is asked for (`texnames::FRONT`).
         crate::texnames::front_end(fr.front_end);
         let picture = match walked {
-            Ok((fj, w)) if fr.front_end => native.render_screen_walked(&fr.ram, &fj, arrival, w),
-            Ok((fj, w)) => native.render_walked(&fr.ram, &fj, level, &fr.read_back, w),
+            Ok((fj, w)) if fr.front_end => {
+                // The pages a level's frames left waiting are not the next level's: a front end's frame drawn ends them.
+                carried.clear();
+                native.render_screen_walked(&fr.ram, &fj, arrival, w)
+            }
+            Ok((fj, w)) => {
+                carried.extend(read_back);
+                native.render_walked(&fr.ram, &fj, level, &std::mem::take(&mut carried), w)
+            }
             Err(e) => Err(e),
         };
         // A level's first frame since its load that drew the world is drawn, every replacement it and the fade in's frames before
@@ -1347,7 +1383,11 @@ const PLAIN_MOST: u32 = 4;
 ///   taken once the pace has failed that for three seconds (`SLOWER_AFTER`: a stall at a level's start does not lower the
 ///   rate), a faster one once it has passed within 90 % for three or within half for half a second (`Holds`); the first is
 ///   chosen at once from the first 30 pictures.
-///   Halving the pictures halves the frame builder's and the GPU's work as well.
+///   Halving the pictures halves the frame builder's and the GPU's work as well. A PC that cannot hold 60 holds its slower pace: the
+///   faster one only after `PLAIN_FASTER_AFTER` with room (`PLAIN_CLEARED_AFTER` with half to spare), each doubled (up to 8 times, `Plain::backoff`)
+///   when a faster pace failed soon after it was taken and reset after `PLAIN_STABLE` without a failure; a gap (a load) and the pictures
+///   of a menu leave `Holds` alone (reset), and every change is logged with the times and what each pace admits (the Steam Deck,
+///   public issue #11: 30 and 60 a second within a hundred fields, a quarter to half of the pictures late).
 /// - Each picture is presented `latency` after its field began (the game's fields begin at its even rate): the presenter submits
 ///   each frame's world (`Native::defer_world`), and once it is done makes its window copy, which is presented at its time by a
 ///   thread of its own (`Presents`); the pictures leave at the fields' intervals, not at the GPU's uneven finishes. The latency is what 49 pictures in
@@ -1377,6 +1417,13 @@ struct Plain {
     /// When the pace's criteria began to hold (`Holds`); whether the first pace was chosen.
     holds: Holds,
     settled: bool,
+    /// The faster pace's backoff (`PLAIN_FASTER_AFTER` times it) and when the pace last changed, and whether to a faster one: a faster
+    /// pace that fails soon after it is taken doubles the time the next one must hold (a PC's time at the slower pace understates its
+    /// time at the faster: its pictures come back to back), and a pace that stays for `PLAIN_STABLE` resets it.
+    backoff: u32,
+    /// When the pace last went faster, and when a faster pace last failed (the pace went slower within `PLAIN_STABLE` of it).
+    raised: Option<Instant>,
+    failed: Option<Instant>,
     /// Since the last line: the pictures and of them those late (their world done after their time); when it began.
     counts: (u64, u64),
     since: Instant,
@@ -1413,6 +1460,16 @@ const RECENT: Duration = Duration::from_secs(1);
 /// (a stall at a level's or a mission's start: the player's above were slow for some 1.7 s) then never lower the rate,
 /// while a GPU that cannot keep the pace fails all along. With one second, that stall took the player to one refresh in 8.
 const SLOWER_AFTER: Duration = Duration::from_secs(3);
+
+/// How long the plain path's faster pace must hold before it is taken: ten seconds with room for it (90 % of its interval), six with
+/// half to spare. A PC that cannot hold 60 (the Steam Deck, issue #11) went from 30 to 60 pictures a second and back within a hundred
+/// fields: its good second at a heavy scene's edge (or after a stall) took the faster pace, which then failed for three seconds
+/// before the slower one came back, a quarter to half of the pictures late all the while. Going down stays at `SLOWER_AFTER`.
+const PLAIN_FASTER_AFTER: Duration = Duration::from_secs(10);
+const PLAIN_CLEARED_AFTER: Duration = Duration::from_secs(6);
+
+/// How long a plain pace must stand to count as stable (`Plain::backoff` goes back to 1).
+const PLAIN_STABLE: Duration = Duration::from_secs(120);
 
 /// The times (ms) of the pictures of the last `RECENT`, each with when it was taken.
 #[derive(Default)]
@@ -1455,9 +1512,10 @@ struct Holds {
 impl Holds {
     /// The pace after this picture: `slow` is what the recent times admit with the usual margin, `fast` with the margin a faster
     /// pace needs (no back and forth at the edge), `clear` with half the interval to spare. A slower pace is taken once `slow`
-    /// has been slower for `SLOWER_AFTER`. A faster one is taken once `fast` has been faster for three seconds, or once `clear`
-    /// has been faster for half a second: a PC far from the edge (one a stall slowed) comes back at once.
-    fn next(&mut self, now: Instant, pace: u32, slow: u32, fast: u32, clear: u32) -> u32 {
+    /// has been slower for `SLOWER_AFTER`. A faster one is taken once `fast` has been faster for `faster_after` (the timeline's three seconds; the plain path's `PLAIN_FASTER_AFTER` times its backoff), or once `clear`
+    /// has been faster for `cleared_after` (half a second on the timeline; the plain path's `PLAIN_CLEARED_AFTER` times its backoff): a PC
+    /// far from the edge (one a stall slowed) comes back at once on the timeline.
+    fn next(&mut self, now: Instant, pace: u32, slow: u32, fast: u32, clear: u32, faster_after: Duration, cleared_after: Duration) -> u32 {
         let held = |t: &mut Option<Instant>, on: bool, d: Duration| match on {
             true => now.duration_since(*t.get_or_insert(now)) >= d,
             false => {
@@ -1466,8 +1524,8 @@ impl Holds {
             }
         };
         let slower = held(&mut self.failing, slow > pace, SLOWER_AFTER);
-        let cleared = held(&mut self.clear, clear < pace, Duration::from_millis(500));
-        let faster = held(&mut self.passing, fast < pace, Duration::from_secs(3));
+        let cleared = held(&mut self.clear, clear < pace, cleared_after);
+        let faster = held(&mut self.passing, fast < pace, faster_after);
         if slower {
             slow
         } else if cleared {
@@ -1482,7 +1540,7 @@ impl Holds {
 
 impl Plain {
     fn new() -> Plain {
-        Plain { pace: 1, latency: 0.0, arrivals: Default::default(), build: Default::default(), gpu: Default::default(), recent: Default::default(), present_ms: 1.0, last: None, last_at: None, holds: Holds::default(), settled: false, counts: (0, 0), since: Instant::now() }
+        Plain { pace: 1, latency: 0.0, arrivals: Default::default(), build: Default::default(), gpu: Default::default(), recent: Default::default(), present_ms: 1.0, last: None, last_at: None, holds: Holds::default(), settled: false, backoff: 1, raised: None, failed: None, counts: (0, 0), since: Instant::now() }
     }
 
     /// Picture `field`'s time (its field began at `at`, the renderer's time on it `build_ms`), once its world is done on the GPU:
@@ -1512,6 +1570,8 @@ impl Plain {
         let gap = self.last.is_none_or(|l| done.saturating_duration_since(l) > Duration::from_millis(500));
         if gap {
             self.arrivals.clear();
+            // What a load's or a stall's time held does not count for the pace (`Holds`).
+            self.holds = Holds::default();
         }
         ring_push(&mut self.arrivals, done.saturating_duration_since(at).as_secs_f64());
         ring_push(&mut self.build, build_ms);
@@ -1532,7 +1592,13 @@ impl Plain {
             _ => self.latency = need,
         }
         self.last_at = Some(at);
-        self.cadence(field);
+        // A menu's pictures (the pause menu, the options, a vendor: little to draw) say nothing of what the world takes: they leave
+        // the pace and what has held toward changing it alone.
+        if uyart::menu_shown() {
+            self.holds = Holds::default();
+        } else {
+            self.cadence(field);
+        }
         let target = at + Duration::from_secs_f64(self.latency);
         self.counts.1 += (done > target) as u64;
         Ok(target)
@@ -1557,6 +1623,11 @@ impl Plain {
         if self.gpu.len() < 30 || self.recent[1].len() < 8 {
             return;
         }
+        // A faster pace that failed is tried again at its longer hold; once `PLAIN_STABLE` has passed since (more than the longest hold),
+        // the hold is the first again.
+        if self.failed.is_some_and(|t| t.elapsed() >= PLAIN_STABLE) {
+            (self.backoff, self.failed) = (1, None);
+        }
         let (build, gpu) = (self.recent[0].mean(), self.recent[1].mean());
         let most = build.max(gpu + self.present_ms) / 1e3;
         let pick = |share: f64| (1..=PLAIN_MOST).find(|&k| most <= share * k as f64 * FIELD_S).unwrap_or(PLAIN_MOST);
@@ -1565,12 +1636,19 @@ impl Plain {
             self.settled = true;
             self.pace = pick(0.95);
         } else {
-            self.pace = self.holds.next(Instant::now(), self.pace, pick(0.95), pick(0.90), pick(0.5));
+            self.pace = self.holds.next(Instant::now(), self.pace, pick(0.95), pick(0.90), pick(0.5), PLAIN_FASTER_AFTER * self.backoff, PLAIN_CLEARED_AFTER * self.backoff);
         }
         if self.pace != was {
+            let now = Instant::now();
+            if self.pace < was {
+                self.raised = Some(now);
+            } else if self.raised.is_some_and(|t| now.duration_since(t) < PLAIN_STABLE) {
+                self.backoff = (self.backoff * 2).min(8);
+                self.failed = Some(now);
+            }
             self.holds = Holds::default();
             PACE.store(self.pace, Ordering::Relaxed);
-            println!("play: field {field}: pictures of one field in {} ({:.0} a second): the frame builder {build:.1} ms and the GPU {gpu:.1} ms a picture (the last second's means)", self.pace, 1.0 / (self.pace as f64 * FIELD_S));
+            println!("play: field {field}: pictures of one field in {} ({:.0} a second), was {was}: the frame builder {build:.1} ms and the GPU {gpu:.1} ms (+ {:.1} ms the presenter) a picture (the last second's means); one field in {} admits them at 95 %, in {} at 90 %, in {} at half; a faster pace now needs {} s", self.pace, 1.0 / (self.pace as f64 * FIELD_S), self.present_ms, pick(0.95), pick(0.90), pick(0.5), PLAIN_FASTER_AFTER.as_secs() * self.backoff as u64);
         }
     }
 }
@@ -2000,6 +2078,11 @@ struct Pending {
     recorded: Instant,
     /// When the field of the game's time it shows (`g`) began, on its frame's field times.
     begun: Instant,
+    /// Its frame's replay, held from its recording until it is submitted (None after): the renderer builds a later frame into the
+    /// frame set the replay holds (`native::FrameSet`: its picture, view and streams) once nothing holds it, and the frame can
+    /// leave the timeline (`push`, a cut) while its picture waits for the GPU; the picture, submitted after, drew the frame's
+    /// bundles with the later frame's view and vertices.
+    hold: Option<Arc<crate::replay::Replay>>,
 }
 
 /// Whether the GPU has done submission `index`, waiting for it `timeout` at most.
@@ -2290,7 +2373,7 @@ impl Timeline {
             self.settled = true;
             self.step = pick(0.93);
         } else {
-            self.step = self.holds.next(Instant::now(), self.step, pick(0.93), pick(0.75), pick(0.5));
+            self.step = self.holds.next(Instant::now(), self.step, pick(0.93), pick(0.75), pick(0.5), Duration::from_secs(3), Duration::from_millis(500));
         }
         self.step = self.step.max(least);
         if self.step != was {
@@ -2351,10 +2434,12 @@ impl Timeline {
         }
     }
 
-    /// Picture `p`'s commands submitted: its world on the GPU.
+    /// Picture `p`'s commands submitted: its world on the GPU. Its frame's set is let go after the submission: what the renderer
+    /// writes into the set from then on reaches the GPU after the picture's commands on the queue.
     fn submit(&mut self, screen: &Screen, mut p: Pending) {
         p.index = Some(screen.queue.submit(std::mem::take(&mut p.cmd)));
         p.submitted = Some(Instant::now());
+        p.hold = None;
         if let (Some(profiler), Some(recording)) = (&mut self.profile, p.profile.take()) { profiler.submitted(recording); }
         self.gpu = Some(p);
     }
@@ -2415,7 +2500,7 @@ impl Timeline {
                 println!("frame stages: record {field} changes {changes_ms:.3}");
             }
             self.shown = Some((g, at));
-            self.recording = Some(Pending { profile: None, cmd, index: None, submitted: None, done: None, drawn: true, fg: None, pic, shape, field, between, again, g, alpha, from: from as u64, at, first, encode_ms: 0.0, recorded: started, begun });
+            self.recording = Some(Pending { profile: None, cmd, index: None, submitted: None, done: None, drawn: true, fg: None, pic, shape, field, between, again, g, alpha, from: from as u64, at, first, encode_ms: 0.0, recorded: started, begun, hold: Some(f.replay.clone()) });
             return Ok(());
         }
         let (world, pic) = if between {
@@ -2444,7 +2529,7 @@ impl Timeline {
         self.shown = Some((g, at));
         let drawn = world.is_some();
         cmd.extend(world.into_iter().flatten());
-        self.staged = Some(Pending { profile: if drawn { profile } else { None }, cmd, index: None, submitted: None, done: None, drawn, fg: crate::streamline::take_begun(), pic, shape, field, between, again, g, alpha, from: from as u64, at, first, encode_ms, recorded: started, begun });
+        self.staged = Some(Pending { profile: if drawn { profile } else { None }, cmd, index: None, submitted: None, done: None, drawn, fg: crate::streamline::take_begun(), pic, shape, field, between, again, g, alpha, from: from as u64, at, first, encode_ms, recorded: started, begun, hold: Some(f.replay.clone()) });
         Ok(())
     }
 

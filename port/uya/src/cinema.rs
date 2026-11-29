@@ -9,7 +9,7 @@
 //! ```
 //!
 //! `sector` is the PSS stream's first disc sector and `bytes` its length (the player's a0 and a1: WAD1's record, the WAD's sector
-//! added), `lang` the front-end language whose sound track plays (0 English, 1 French, 2 German, 3 Spanish, 4 Italian). It
+//! added), `lang` the language byte 0x143A07, which is the number of the sound track that plays (`mpeg::audio::Track::new`). It
 //! returns when the movie is over: true when it was skipped (the player's return value, 1 when Start ended it), false when it
 //! played to its end. It plays into the window and the device that `play.rs` set up: `attach` (the window's channel, the input,
 //! the press script and the game's field counter) and `set_audio` (the device's ring, `audio.rs`) must have been called. A movie
@@ -127,7 +127,8 @@ fn play(p: &Player, audio: &Link, a: [u32; 3]) -> Result<bool, String> {
     }
     let mut f = std::fs::File::open(&p.iso).map_err(|e| format!("{}: {e}", p.iso))?;
     f.seek(SeekFrom::Start(lba as u64 * 2048)).map_err(|e| e.to_string())?;
-    // The fields before the movie are in the ring: the movie's sound follows them.
+    // The fields before the movie are in the ring (what is still waiting there is dropped as the movie starts); the movie's sound
+    // starts the device once `audio::MOVIE_PRIME_SECS` of it are in.
     let base = audio.movie_begin();
     let r = run(p, audio, base, f.take(bytes), a);
     audio.movie_end();
@@ -141,7 +142,7 @@ fn run(p: &Player, audio: &Link, base: u64, src: impl Read, a: [u32; 3]) -> Resu
     let field0 = p.field.load(Ordering::SeqCst);
     // The buttons held when the movie starts do not skip it; a new press does (a press of the script counts as new).
     let mut held = p.input.lock().expect("input lock").field(0, true).buttons;
-    println!("play: field {field0}: movie at sector {lba:#x}, {bytes} bytes");
+    println!("play: field {field0}: movie at sector {lba:#x}, {bytes} bytes, sound track {}", track.id());
     // The pictures waiting for their time (seconds into the movie), the first picture's time stamp (90 kHz) and frame rate code.
     let (mut pics, mut v0, mut rate) = (VecDeque::<(f64, Frame)>::new(), None::<u64>, 0u8);
     // The sound decoded before its start against the pictures was known, and the frames of sound put in the ring (from the

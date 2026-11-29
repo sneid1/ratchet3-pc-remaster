@@ -2149,7 +2149,11 @@ impl Shrubs {
         // offset from the eye. A triangle wholly outside one is clipped whole and draws no pixel.
         let (f, u) = (cam.forward, cam.up);
         let r = [f[1] * u[2] - f[2] * u[1], f[2] * u[0] - f[0] * u[2], f[0] * u[1] - f[1] * u[0]];
-        let planes = [(1.0, r, cam.tan[0]), (-1.0, r, cam.tan[0]), (1.0, u, cam.tan[1]), (-1.0, u, cam.tan[1])].map(|(s, axis, t)| {
+        // Opened as the game's culls are (`uyart::open_tan`, with the pictures between frames): they look where the camera is between
+        // this frame's and the one before.
+        let open = uyart::open_tan;
+        let (th, tv) = (open(cam.tan[0]), open(cam.tan[1]));
+        let planes = [(1.0, r, th), (-1.0, r, th), (1.0, u, tv), (-1.0, u, tv)].map(|(s, axis, t)| {
             let n = [0, 1, 2].map(|k| f[k] - s * axis[k] / t);
             (n, dot(n, n).sqrt())
         });

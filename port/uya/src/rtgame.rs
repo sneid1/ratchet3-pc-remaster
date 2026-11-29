@@ -21,31 +21,40 @@ fn rd32(ram: &[u8], a: u32) -> u32 {
 struct SndModule(Arc<Mutex<crate::snd::Engine>>, Vec<uyafmt::levelcode::LevelGlobals>);
 
 /// The runtime's EE memory and disc as the sound engine reaches them.
-struct SndHost<'a>(&'a mut dyn uyart::iop::SoundHost);
+struct SndHost<'a> {
+    host: &'a mut dyn uyart::iop::SoundHost,
+    /// The disc reads of the call made before the engine's lock was taken (`snd::rpc::prefetch`).
+    ahead: crate::snd::rpc::Prefetch,
+}
 
 impl crate::snd::rpc::Host for SndHost<'_> {
     fn read_ee(&mut self, addr: u32, len: usize) -> Result<Vec<u8>, String> {
-        self.0.read_ee(addr, len)
+        self.host.read_ee(addr, len)
     }
     fn write_ee(&mut self, addr: u32, bytes: &[u8]) -> Result<(), String> {
-        self.0.write_ee(addr, bytes)
+        self.host.write_ee(addr, bytes)
     }
     fn read_disc(&mut self, lba: u32, sectors: u32) -> Result<Vec<u8>, String> {
-        self.0.read_disc(lba, sectors)
+        if let Some(bytes) = self.ahead.take(lba, sectors) {
+            return Ok(bytes);
+        }
+        self.host.read_disc(lba, sectors)
     }
     fn disc_sectors(&mut self) -> u64 {
-        self.0.disc_sectors()
+        self.host.disc_sectors()
     }
     fn read_iop(&mut self, addr: u32, len: usize) -> Result<Vec<u8>, String> {
-        self.0.read_iop(addr, len)
+        self.host.read_iop(addr, len)
     }
 }
 
 impl uyart::iop::Sound for SndModule {
     fn call(&mut self, host: &mut dyn uyart::iop::SoundHost, sid: u32, fno: u32, send: &[u8]) -> Result<Vec<u8>, String> {
+        // The call's disc reads are made before the engine's lock is taken: the mixer thread makes the device's frames through it.
+        let ahead = crate::snd::rpc::prefetch(&mut SndHost { host: &mut *host, ahead: Default::default() }, &self.0, sid, fno, send)?;
         let mut e = self.0.lock().map_err(|_| "the sound engine's lock is poisoned (the mixer thread panicked)")?;
         let stops = e.stops();
-        let r = e.call(&mut SndHost(host), sid, fno, send)?;
+        let r = e.call(&mut SndHost { host, ahead }, sid, fno, send)?;
         if e.stops() != stops {
             respawn_music(host, &self.1)?;
         }
@@ -675,24 +684,28 @@ pub(super) fn game(iso: &str, (presses, clicks, warps, mice): (&[(u64, u16, u64)
     // game's core: the walk of a frame (several ms on this PC with the other cores busy) made a field
     // with a dropped picture overrun its 16.7 ms, so a renderer that fell behind slowed the game as well (the v0.1.4 player's
     // i7-13700K: a fifth to a third of the pictures dropped and 53 to 57 fields a second). It takes the frame's jobs and RAM
-    // buffer and gives back the pages and the buffer; the game thread takes what it gave back each field, and all of it before it
-    // hands the renderer its next frame, which carries those pages (`read_back`).
-    let (to_read_back, read_back_rx) = std::sync::mpsc::channel::<(crate::jobs::Kicked, uyart::RamCopy)>();
-    let (read_back_tx, read_backs) = std::sync::mpsc::channel::<(Result<Vec<u32>, String>, uyart::RamCopy)>();
+    // buffer and gives back the buffer to the game thread, and the pages to the renderer (`ReadBack::Later`): the frame the game
+    // hands the renderer next carries the pages' place, in order, and the renderer waits for them (the game did, on a slow CPU:
+    // 352 fields of a Steam Deck's play.log waited over 5 ms for the walk, 5.5 s in all).
+    let (to_read_back, read_back_rx) = std::sync::mpsc::channel::<(crate::jobs::Kicked, Option<crate::jobs::Kicked>, uyart::RamCopy, std::sync::mpsc::Sender<Result<Vec<u32>, String>>)>();
+    let (read_back_tx, read_backs) = std::sync::mpsc::channel::<uyart::RamCopy>();
     let walker_boot = boot.clone();
     std::thread::Builder::new()
         .name("uya read-back".into())
         .spawn(move || {
-            for (jobs, ram) in read_back_rx {
-                let pages = jobs.into_frame(&ram).map(|fj| main_read_back(&fj, &walker_boot));
-                if read_back_tx.send((pages, ram)).is_err() {
-                    break;
-                }
+            for (jobs, earlier, ram, pages_tx) in read_back_rx {
+                // The frames before the field's last (`Frame::earlier`) first, then the last's own.
+                let pages = earlier
+                    .map_or(Ok(Vec::new()), |k| k.into_frame(&ram).map(|fj| main_read_back(&fj, &walker_boot)))
+                    .and_then(|mut first| jobs.into_frame(&ram).map(|fj| first.extend(main_read_back(&fj, &walker_boot))).map(|()| first));
+                // The pages go to the renderer itself (`ReadBack::Later`); a renderer that has stopped needs none.
+                let _ = pages_tx.send(pages);
+                // The buffer goes back whether or not the game is still there: the loop ends when the game closes `to_read_back`, after
+                // the walks queued, so every frame handed over gets its pages (or its error).
+                let _ = read_back_tx.send(ram);
             }
         })
         .map_err(|e| format!("play: the read-back thread: {e}"))?;
-    // The frames with the read-back thread.
-    let mut reading_back = 0usize;
     let ctl_boot = match control {
         Some(_) => Some(&*boot),
         None => None,
@@ -721,7 +734,7 @@ pub(super) fn game(iso: &str, (presses, clicks, warps, mice): (&[(u64, u16, u64)
     // Select held in the last field: a press, not a hold, opens the update notice's page (below).
     let mut select_was = false;
     // The main frame's pages read back in jobs the renderer did not get (`main_read_back`), for the next frame it draws.
-    let mut read_back: Vec<u32> = Vec::new();
+    let mut read_back: Vec<ReadBack> = Vec::new();
     // Whether a new game's camera invert options have been set NORMAL (`CAMERA_INVERT_V`).
     let mut camera_normal = false;
     let shot_tx = tx.clone();
@@ -1083,11 +1096,10 @@ pub(super) fn game(iso: &str, (presses, clicks, warps, mice): (&[(u64, u16, u64)
         }
         // A main-frame read-back in the frames before the field's last (the game saving the picture shown: a pause's first
         // frame), which the renderer does not get: given with the next frame it draws (`read_back`).
-        if out.earlier > 0 {
-            let s = Instant::now();
-            read_back.extend(main_read_back(&crate::jobs::Kicked::new(f, out.earlier_jobs, Vec::new()).into_frame(&before)?, &boot));
-            parts.earlier = ms_since(s);
-        }
+        // The walk is the frame's own thread's (`play::walk_ahead`) when the frame is handed over (the frame's RAM is `before`),
+        // else the read-back thread's, or the game's own when neither can take it (below): it took a Steam Deck's game thread
+        // 15 to 22 ms in each of 142 fields (2.9 s in 1.6 minutes' play).
+        let mut earlier = (out.earlier > 0).then(|| crate::jobs::Kicked::new(f, out.earlier_jobs, Vec::new()));
         // The transfers of the frames before the field's last, and the last's own.
         let mut uploads = out.uploads;
         let own = uploads.split_off(uploads.partition_point(|u| u.job < out.earlier));
@@ -1173,16 +1185,17 @@ pub(super) fn game(iso: &str, (presses, clicks, warps, mice): (&[(u64, u16, u64)
         if MC_HIDDEN.contains(&message) || message == LEVEL_SAVING {
             // The memory card message is not shown: the window keeps the picture before it.
             pending.extend(own);
+            if let Some(k) = earlier.take() {
+                read_back.push(ReadBack::Pages(main_read_back(&k.into_frame(&before)?, &boot)));
+            }
             m.ram.copy_to(&mut before)?;
             before_set = true;
             next = Instant::now();
             continue;
         }
-        // The read-back thread's finished walks: their pages for the next frame drawn, their buffers spare.
-        while let Ok((pages, ram)) = read_backs.try_recv() {
-            read_back.extend(pages?);
+        // The read-back thread's finished walks: their RAM buffers spare (the pages go to the renderer itself).
+        while let Ok(ram) = read_backs.try_recv() {
             spare.push(ram);
-            reading_back -= 1;
         }
         // Whether the renderer is offered this field: on the plain path's pace (`play::PACE`, one field in N where the PC cannot
         // draw every one: a steady 30, 20 or 15 pictures a second), the fields between pass as fields the renderer was too busy
@@ -1215,21 +1228,17 @@ pub(super) fn game(iso: &str, (presses, clicks, warps, mice): (&[(u64, u16, u64)
             None => {
                 let s = Instant::now();
                 pending.extend(own);
-                read_back.extend(main_read_back(&jobs.into_frame(&before)?, &boot));
+                if let Some(k) = earlier.take() {
+                    read_back.push(ReadBack::Pages(main_read_back(&k.into_frame(&before)?, &boot)));
+                }
+                read_back.push(ReadBack::Pages(main_read_back(&jobs.into_frame(&before)?, &boot)));
                 m.ram.copy_to(&mut before)?;
                 before_set = true;
                 parts.dropped = ms_since(s);
             }
             Some(mut now) => {
-                // The pages of the frames the read-back thread still holds go with this one.
-                let s = Instant::now();
-                while reading_back > 0 {
-                    let (pages, ram) = read_backs.recv().map_err(|_| "play: the read-back thread stopped")?;
-                    read_back.extend(pages?);
-                    spare.push(ram);
-                    reading_back -= 1;
-                }
-                parts.read_back = ms_since(s);
+                // The pages of the frames the read-back thread still holds go with this one as theirs to come (`ReadBack::Later`):
+                // the renderer waits for them, not the game.
                 // The next field's start, needed only if it kicks no frame (`before_set`).
                 before_set = !out.kicked;
                 if before_set {
@@ -1237,7 +1246,7 @@ pub(super) fn game(iso: &str, (presses, clicks, warps, mice): (&[(u64, u16, u64)
                 }
                 let ram = std::mem::replace(&mut before, now);
                 let prompts = input.lock().expect("input lock").prompts();
-                let msg = Msg::Field(Frame { field: f, at, ram, jobs, read_back: std::mem::take(&mut read_back), uploads_before: std::mem::take(&mut pending), uploads: own, front_end: m.front_end(), prompts, menu, lines, pointer: pointer.at, bindings: menus.bindings });
+                let msg = Msg::Field(Frame { field: f, at, ram, jobs, earlier: earlier.take().map(|k| (k, boot.clone())), read_back: std::mem::take(&mut read_back), uploads_before: std::mem::take(&mut pending), uploads: own, front_end: m.front_end(), prompts, menu, lines, pointer: pointer.at, bindings: menus.bindings });
                 let pace = u64::from(crate::play::PACE.load(Ordering::Relaxed));
                 if !settle {
                     // A field off the pace goes the way of one the renderer was too busy for (its read-back walked on the read-back
@@ -1260,8 +1269,9 @@ pub(super) fn game(iso: &str, (presses, clicks, warps, mice): (&[(u64, u16, u64)
                         }
                         Err(std::sync::mpsc::TrySendError::Full(Msg::Field(fr))) => {
                             read_back = fr.read_back;
-                            to_read_back.send((fr.jobs, fr.ram)).map_err(|_| "play: the read-back thread stopped")?;
-                            reading_back += 1;
+                            let (pages_tx, pages_rx) = std::sync::mpsc::channel();
+                            to_read_back.send((fr.jobs, fr.earlier.map(|(k, _)| k), fr.ram, pages_tx)).map_err(|_| "play: the read-back thread stopped")?;
+                            read_back.push(ReadBack::Later(pages_rx));
                             pending = fr.uploads_before;
                             pending.extend(fr.uploads);
                         }
@@ -1350,17 +1360,13 @@ fn ms_since(s: Instant) -> f64 {
 struct FieldParts {
     /// From the field's start to the game's field: the input, a control command, the field's settings.
     before: f64,
-    /// The sound engine's field, the RAM copied for a field that kicked no frame, the read-back walk of the frames before the
-    /// field's last.
+    /// The sound engine's field, the RAM copied for a field that kicked no frame.
     sound: f64,
     copy: f64,
-    earlier: f64,
-    /// The hand-over in all; of it the wait for a RAM buffer from a renderer held on a frame, the wait for the read-back thread's
-    /// walks, the wait to hand the frame to a held renderer, and the read-back walk and RAM copy of a field the renderer was too
+    /// The hand-over in all; of it the wait for a RAM buffer from a renderer held on a frame, the wait to hand the frame to a held renderer, and the read-back walk and RAM copy of a field the renderer was too
     /// busy for (no buffer); whether the renderer was held.
     hand_over: f64,
     buffer: f64,
-    read_back: f64,
     send: f64,
     dropped: f64,
     held: bool,
@@ -1373,16 +1379,37 @@ struct FieldParts {
 fn slow_field(f: u64, took: f64, p: &FieldParts, w: &uyart::machine::FieldWaits, running: Option<(u32, u32, u32)>) {
     let running = running.map_or(String::new(), |(t, pc, ra)| format!(", thread {t} running at {pc:08x} (ra {ra:08x})"));
     println!(
-        "play: field {f}: {took:.1} ms: before the game's field {:.1}; the game's field {:.1} ({:.1} past its deadline{running}; {} turns waited {:.2} ms from given to running, at most {:.2}; RAM copies {:.2}; the GS events' walk waited for {:.2}); the sound {:.1}; the RAM copy {:.1}; the earlier frames' read-back {:.1}; the hand-over {:.1} (a RAM buffer waited for {:.1}, the read-back thread {:.1}, the held renderer {:.1}, a field not drawn walked and copied {:.1}; the renderer {})",
-        p.before, w.ms, w.past_deadline, w.turns, w.turn_wait, w.turn_wait_max, w.ram_copy, w.walk_wait, p.sound, p.copy, p.earlier, p.hand_over, p.buffer, p.read_back, p.send, p.dropped, if p.held { "held" } else { "not held" }
+        "play: field {f}: {took:.1} ms: before the game's field {:.1}; the game's field {:.1} ({:.1} past its deadline{running}; {} turns waited {:.2} ms from given to running, at most {:.2}; RAM copies {:.2}; the GS events' walk waited for {:.2}); the sound {:.1}; the RAM copy {:.1}; the hand-over {:.1} (a RAM buffer waited for {:.1}, the held renderer {:.1}, a field not drawn walked and copied {:.1}; the renderer {})",
+        p.before, w.ms, w.past_deadline, w.turns, w.turn_wait, w.turn_wait_max, w.ram_copy, w.walk_wait, p.sound, p.copy, p.hand_over, p.buffer, p.send, p.dropped, if p.held { "held" } else { "not held" }
     );
+}
+
+/// A frame's read-back pages (`main_read_back`), in the order of the frames they came from: walked already, or walked on the
+/// read-back thread, which hands them to the renderer (`resolve`) so the game thread never waits for that walk.
+pub(crate) enum ReadBack {
+    Pages(Vec<u32>),
+    Failed(String),
+    Later(std::sync::mpsc::Receiver<Result<Vec<u32>, String>>),
+}
+
+/// The pages of `parts`, in order; waits for any walk the read-back thread has not finished.
+pub(crate) fn resolve(parts: Vec<ReadBack>) -> Result<Vec<u32>, String> {
+    let mut pages = Vec::new();
+    for part in parts {
+        match part {
+            ReadBack::Pages(p) => pages.extend(p),
+            ReadBack::Failed(e) => return Err(e),
+            ReadBack::Later(rx) => pages.extend(rx.recv().map_err(|_| "play: the read-back thread stopped".to_string())??),
+        }
+    }
+    Ok(pages)
 }
 
 /// The main frame's pages that `jobs` read back before their first primitive (`mobies::Transfer`, TRXDIR 1 at index 0: the game
 /// keeping the picture shown, which it puts back under a pause's menus). The renderer grabs its picture shown for them
 /// (`native::Native::render`); jobs it does not get (an earlier frame in a field, a field it could not take) carry them to the
 /// next frame it draws. Jobs the walk cannot read read back nothing.
-fn main_read_back(jobs: &crate::jobs::FrameJobs, boot: &uyafmt::boot::Boot) -> Vec<u32> {
+pub(crate) fn main_read_back(jobs: &crate::jobs::FrameJobs, boot: &uyafmt::boot::Boot) -> Vec<u32> {
     let Ok(w) = crate::mobies::walk(jobs, boot, false, None) else { return Vec::new() };
     w.transfers.iter().filter(|t| t.dir == 1 && t.index == 0).filter_map(|t| t.main_pages().ok()).flatten().collect()
 }

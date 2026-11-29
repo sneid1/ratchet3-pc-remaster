@@ -99,7 +99,14 @@ pub struct Host {
     pub fov: AtomicU32,
     pub cam_speed: AtomicU32,
     pub aim: std::sync::atomic::AtomicBool,
+    /// Pictures between the game's frames are drawn (`play`: a display above 61 Hz with the fields paced): the culls open the view
+    /// by `CULL_OPEN` at each side (`Cpu::cull_view`), so the camera between two frames sees what frame N's cull kept. Last in the
+    /// struct: the level libraries read the fields before it.
+    pub between: std::sync::atomic::AtomicBool,
 }
+
+/// The tangent of the angle the culls open the view by at each side while pictures between frames are drawn: 6 degrees.
+pub const CULL_OPEN: f32 = 0.1051;
 
 /// The camera option of player 0 (camera_setting: 0 third person, 1 lock-strafe, 2 first person).
 pub const CAMERA_SETTING: u32 = 0x14_39F4;
@@ -154,6 +161,10 @@ pub struct Cpu {
     /// original picture's width), `ui_n` of them.
     pub ui: [(u32, f32); UI_MAX],
     pub ui_n: u32,
+    /// The view's vertical tangent as the game wrote it times the field of view's factor, at the last load of the view's quadword
+    /// that set `view_h` (the translation's widened loads, `cull_view`), beside it. Last in the struct. The level libraries read it
+    /// (`in_original_view`, at the moby cull's drawn store) and write it (their widened quadword loads).
+    pub view_v: u32,
 }
 
 /// The most HUD elements `ui_screen` places (Veldin's HUD screen has 53).
@@ -198,6 +209,7 @@ impl Cpu {
             host,
             ui: [(0, 0.0); UI_MAX],
             ui_n: 0,
+            view_v: 0,
         }
     }
 
@@ -240,19 +252,57 @@ impl Cpu {
         (f32::from_bits(w) * self.view_fov()).to_bits()
     }
 
-    /// The moby cull's side test as the original view makes it (uyatr's `DRAWN`): func_L01_0043EA78 takes a moby that passed
-    /// its tests, with vf2 = (|x|, |y|, z) of its bounding sphere in view space and vf1.w its radius, as within the view's sides
-    /// when vf7.x = h z - (|x| - r sqrt(1 + h^2)) is not negative (vf20.x and vf22.x: the tangent, and the 1/cos(atan h) the
-    /// view's setup made of it). Here with the tangent as the game wrote it: what the game decided before the view was widened.
-    /// Always true on an original-shaped screen, where nothing was widened.
-    pub fn in_original_view(&self) -> bool {
-        if self.view_k() == 1.0 {
-            return true;
+    /// A view tangent opened by `CULL_OPEN` (the tangent of its angle plus 6 degrees), kept below the angle's pole.
+    #[inline(always)]
+    pub fn open_tan(t: f32) -> f32 {
+        let t = t.clamp(-9.0, 9.0);
+        (t + CULL_OPEN) / (1.0 - t * CULL_OPEN)
+    }
+
+    fn between(&self) -> bool {
+        unsafe { &*self.host }.between.load(Ordering::Relaxed)
+    }
+
+    /// The quadword (h, v, 1/cos(atan h), 1/cos(atan v)) a cull loads from the view (+0xB0, or its copies), the tangents opened by
+    /// `CULL_OPEN` and the secants made from them while pictures between frames are drawn (`Host::between`); as it is otherwise.
+    pub fn open_view(&self, q: [u32; 4]) -> [u32; 4] {
+        if !self.between() {
+            return q;
         }
-        let h = f32::from_bits(self.view_h);
+        let (h, v) = (Self::open_tan(f32::from_bits(q[0])), Self::open_tan(f32::from_bits(q[1])));
+        [h.to_bits(), v.to_bits(), (1.0 + h * h).sqrt().to_bits(), (1.0 + v * v).sqrt().to_bits()]
+    }
+
+    /// The same for a story level's culls at the load of the view's +0xB0 quadword (`a` its h and v, `b` its secants): h x `view_k`
+    /// x `fov` (`widen`, which keeps h at the original shape in `view_h`), v x `fov` (kept in `view_v`), then opened.
+    pub fn cull_view(&mut self, a: u64, b: u64) -> [u32; 4] {
+        let h = self.widen(a as u32);
+        let v = self.fov((a >> 32) as u32);
+        self.view_v = v;
+        self.open_view([h, v, b as u32, (b >> 32) as u32])
+    }
+
+    /// The frustum quadword a cull loads from the view's +0x1F0 (its x 1/cos(atan h) of the widened h, its y the view's +0xBC,
+    /// 1/cos(atan v): the moby cull's side tests take both) with the secants of the opened tangents `h` and `v` (what `open_view`
+    /// made of the cull's h and v) while pictures between frames are drawn.
+    pub fn open_frustum(&self, mut q: [u32; 4], h: u32, v: u32) -> [u32; 4] {
+        if self.between() {
+            let (h, v) = (f32::from_bits(h), f32::from_bits(v));
+            q[0] = (1.0 + h * h).sqrt().to_bits();
+            q[1] = (1.0 + v * v).sqrt().to_bits();
+        }
+        q
+    }
+
+    /// The moby cull's side tests as the original view makes them (uyatr's `DRAWN`): func_L01_0043EA78 takes a moby that passed
+    /// its tests, with vf2 = (|x|, |y|, z) of its bounding sphere in view space and vf1.w its radius, as within the view's sides
+    /// when vf7.x = h z - (|x| - r sqrt(1 + h^2)) and the same with v and |y| are not negative (h and v as the game wrote them, times
+    /// the field of view's factor: `view_h`, `view_v`; the culls' own tangents are wider by the screen's shape and the opening).
+    pub fn in_original_view(&self) -> bool {
         let f = |r: usize, l: usize| f32::from_bits(self.vf[r][l]);
-        let side = h * f(2, 2) - (f(2, 0) - (1.0 + h * h).sqrt() * f(1, 3));
-        side.to_bits() >> 31 == 0
+        let side = |t: f32, a: f32| t * f(2, 2) - (a - (1.0 + t * t).sqrt() * f(1, 3));
+        let (h, v) = (f32::from_bits(self.view_h), f32::from_bits(self.view_v));
+        side(h, f(2, 0)).to_bits() >> 31 == 0 && side(v, f(2, 1)).to_bits() >> 31 == 0
     }
 
     /// The moby cull's drawn byte (moby +0x31, `flag`) where the moby passed the widened view's tests (uyatr's `DRAWN`, before

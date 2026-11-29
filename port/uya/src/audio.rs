@@ -71,6 +71,14 @@ pub fn wav_header_at(frames: u64, rate: u32) -> [u8; 44] {
 const RATE: f64 = 48000.0;
 /// Frames in the ring before the device starts (or starts again after an underrun): about four fields.
 const PRIME: usize = 3200;
+/// A movie's sound: the seconds of it in the ring before the device starts, and the frames the device starts again at after it
+/// ran dry inside a movie (the decode fell behind: the sound comes back as soon as some of it has, rather than after another
+/// `PRIME`). The prime stays under the lead the movie's decode keeps (`cinema.rs`'s `AHEAD`, 0.5 s: it stops feeding at that
+/// lead, and the device has not moved yet while it waits): the windowed sinc that brings the sound to a device's rate holds a few
+/// of its input frames back, so a ring made at another rate holds a little less than the lead, and a prime at the lead would
+/// never be reached.
+const MOVIE_PRIME_SECS: f64 = 0.4;
+const MOVIE_RESUME: usize = 1200;
 /// The fill the rate control holds the ring's average at.
 const TARGET: f64 = 2600.0;
 /// The most frames the game's sound may have waiting: a field's frames that would take the ring above it are dropped.
@@ -151,6 +159,8 @@ struct Ring {
     skipping: bool,
     /// The rate control is on (the game's sound; off for a movie, which the picture follows).
     control: bool,
+    /// The frames in the ring before the device starts or starts again (`PRIME`; a movie's own, `movie_begin`).
+    start_at: usize,
     gain: f32,
     last: [f32; 2],
     /// `popped` when the device last played a frame that was not silent.
@@ -251,12 +261,16 @@ impl Ring {
     /// The device's next frame, the read position moving on by `step` frames of the mix (read with the windowed sinc with `hq`).
     fn next(&mut self, step: f64, hq: bool) -> [f32; 2] {
         if !self.playing {
-            let need = if self.eof { 3 } else { PRIME };
+            let need = if self.eof { 3 } else { self.start_at };
             if self.buf.len() < need {
                 return self.silence();
             }
             self.playing = true;
             self.quiet = false;
+            if !self.control {
+                // Inside a movie: after a dry-out the sound comes back at once (`MOVIE_RESUME`).
+                self.start_at = MOVIE_RESUME;
+            }
             self.gain = 0.0;
             self.avg = self.buf.len() as f64;
         }
@@ -342,6 +356,7 @@ impl Link {
             eof: false,
             skipping: false,
             control: true,
+            start_at: PRIME,
             gain: 0.0,
             last: [0.0; 2],
             loud: 0,
@@ -430,21 +445,31 @@ impl Link {
         if frames.is_empty() {
             return;
         }
-        {
-            let mut g = self.ring();
-            if g.buf.len() + frames.len() > limit {
-                g.stats.overruns += frames.len() as u64;
-                g.skipping = true;
-            } else {
-                g.skipping = false;
-                g.buf.extend(frames.iter().copied());
-                g.pushed += frames.len() as u64;
-                g.stats.pushed += frames.len() as u64;
-                let fill = g.buf.len();
-                g.stats.max_fill = g.stats.max_fill.max(fill);
-            }
+        let mut g = self.ring();
+        if limit != usize::MAX && !g.control {
+            // The game's frames while a movie plays (a refill the mixer thread began before the movie did): the movie's sound is
+            // all the ring takes, and the WAV has none of them.
+            return;
         }
-        self.note(frames);
+        if g.buf.len() + frames.len() > limit {
+            g.stats.overruns += frames.len() as u64;
+            g.skipping = true;
+        } else {
+            g.skipping = false;
+            g.buf.extend(frames.iter().copied());
+            g.pushed += frames.len() as u64;
+            g.stats.pushed += frames.len() as u64;
+            let fill = g.buf.len();
+            g.stats.max_fill = g.stats.max_fill.max(fill);
+        }
+        // The WAV is written in step with the ring: its lock is taken before the ring's is let go (a movie's drop of the waiting
+        // frames takes the ring's, then the WAV's, so its truncate waits for this write), and the file is written after, so the
+        // device's callback (`render`, which takes the ring's lock) never waits for the disc.
+        let mut wav = self.wav.lock().expect("audio wav lock");
+        drop(g);
+        if let Some(w) = wav.as_mut() {
+            w.write(frames);
+        }
     }
 
     /// Frames for the WAV only: the silence of the fields before the driver exists keeps the WAV in step with the game's time,
@@ -487,15 +512,25 @@ impl Link {
         }
     }
 
-    /// A movie is about to play: the fields before it are in the ring, and the rate control is off (the pictures follow the
-    /// device's clock). Returns the stream position (frames) its first frame will have.
+    /// A movie is about to play: the fields before it have been mixed and what of them still waits in the ring is dropped (the
+    /// device then starts with the movie's sound), and the rate control is off (the pictures follow the device's clock). Returns
+    /// the stream position (frames) its first frame will have.
     pub fn movie_begin(&self) -> u64 {
         self.barrier();
         *self.movie_rs.lock().expect("movie resampler lock") = None;
         let mut r = self.ring();
+        // What the game's fields left waiting is not played (it was about to be, under the movie's lead: a ring that ran dry
+        // before the movie's sound came was counted as an underrun and the device then waited for its priming): the device
+        // starts with the movie's sound, once `MOVIE_PRIME_SECS` of it are in the ring.
+        let dropped = r.quiesce();
         r.control = false;
         r.eof = false;
-        r.pushed
+        r.start_at = (MOVIE_PRIME_SECS * self.rate) as usize;
+        let base = r.pushed;
+        if let Some(w) = self.wav.lock().expect("audio wav lock").as_mut() {
+            w.truncate(dropped);
+        }
+        base
     }
 
     /// The movie's sound is all in the ring: the device plays what is there and may run dry.
@@ -510,10 +545,11 @@ impl Link {
         let dropped = r.quiesce();
         r.control = true;
         r.eof = false;
-        drop(r);
+        r.start_at = PRIME;
         if let Some(w) = self.wav.lock().expect("audio wav lock").as_mut() {
             w.truncate(dropped);
         }
+        drop(r);
         self.movies.fetch_add(1, Ordering::SeqCst);
     }
 

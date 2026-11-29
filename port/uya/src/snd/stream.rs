@@ -115,7 +115,7 @@ pub struct Duck {
 
 /// The clip at sector `lba`, its header `ring` bytes into the sector: its PS-ADPCM frames and the rate (989snd reads the header
 /// from the first sector, then the data).
-fn read_clip(host: &mut dyn Host, lba: u32, ring: u16) -> Result<(Vec<u8>, u32), String> {
+pub(super) fn read_clip(host: &mut dyn Host, lba: u32, ring: u16) -> Result<(Vec<u8>, u32), String> {
     let head = host.read_disc(lba, 1)?;
     let h = head.get(ring as usize..ring as usize + 0x30).ok_or_else(|| format!("stream clip at sector {lba}: its header at +{ring:#x} runs past the sector"))?;
     if &h[0..4] != b"VAGp" {
@@ -337,6 +337,52 @@ impl Engine {
         let si = self.streams.list.len() - 1;
         self.stream_refresh(si);
         Ok(handle)
+    }
+
+    /// The clips (sector, header offset) `stream_start` with the arguments `w` would read now: none when it answers before reading
+    /// (the stream engine not started, a one-channel part queued behind a stereo stream, `after` missing with flag 0x10, the
+    /// readers or records all taken, a clip past the disc's end `disc_end`). A read-only look: what `rpc::prefetch` reads ahead.
+    pub(super) fn stream_clips(&self, w: &[u32], disc_end: u64) -> Vec<(u32, u16)> {
+        let g = |i: usize| w.get(i).copied().unwrap_or(0);
+        if self.streams.count == 0 {
+            return Vec::new();
+        }
+        let (lba, lba_r) = (g(0), g(1));
+        let ring = [g(2) as u16, g(3) as u16];
+        let (after, flags) = (g(5), g(7));
+        let clips: Vec<(u32, u16)>;
+        let mut queued = false;
+        if after != 0 {
+            if let Some(si) = self.stream_find(after) {
+                let stereo = self.streams.list[si].mode == Mode::Stereo;
+                if stereo && lba_r == 0 {
+                    return Vec::new();
+                }
+                queued = true;
+                clips = if stereo { vec![(lba, ring[0]), (lba_r, ring[1])] } else { vec![(lba, ring[0])] };
+            } else if flags & 0x10 != 0 {
+                return Vec::new();
+            } else {
+                clips = Vec::new();
+            }
+        } else {
+            clips = Vec::new();
+        }
+        let clips = if queued {
+            clips
+        } else {
+            let stereo = lba_r != 0;
+            let readers = if stereo { 2 } else { 1 };
+            let used: usize = self.streams.list.iter().map(|s| s.readers).sum();
+            if used + readers > self.streams.count || (0..self.streams.count).all(|r| self.streams.list.iter().any(|s| s.handle >> 16 & 0xff == r as u32)) {
+                return Vec::new();
+            }
+            if stereo { vec![(lba, ring[0]), (lba_r, ring[1])] } else { vec![(lba, ring[0])] }
+        };
+        if clips.iter().any(|c| c.0 as u64 >= disc_end) {
+            return Vec::new();
+        }
+        clips
     }
 
     /// The volumes of a stream's voices from its volume, pan and group (989snd FUN_00016B50, FUN_0001B140 with only the channel's

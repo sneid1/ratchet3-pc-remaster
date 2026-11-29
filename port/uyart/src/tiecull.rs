@@ -691,8 +691,8 @@ r[AT] = sx(k.hi(c, 0x004afbb0));
 r[AT] = add32(r[AT], k.lo(c, 0x004afbb4) as u64);
 { let (a, b) = c.rd128((r[AT] as u32).wrapping_add(0x00000230)); c.vf[18] = [a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32]; }
 { let (a, b) = c.rd128((r[AT] as u32).wrapping_add(0x000000a0)); c.vf[19] = [a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32]; }
-{ let (a, b) = c.rd128((r[AT] as u32).wrapping_add(0x000000b0)); let (h, v) = if wide { (c.widen(a as u32), c.fov((a >> 32) as u32)) } else { (a as u32, (a >> 32) as u32) }; c.vf[20] = [h, v, b as u32, (b >> 32) as u32]; }
-{ let (a, b) = c.rd128((r[AT] as u32).wrapping_add(0x000001f0)); c.vf[22] = [a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32]; }
+{ let (a, b) = c.rd128((r[AT] as u32).wrapping_add(0x000000b0)); c.vf[20] = if wide { c.cull_view(a, b) } else { [a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32] }; }
+{ let (a, b) = c.rd128((r[AT] as u32).wrapping_add(0x000001f0)); c.vf[22] = [a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32]; if wide { c.vf[22] = c.open_frustum(c.vf[22], c.vf[20][0], c.vf[20][1]); } }
 { let (a, b) = c.rd128((r[AT] as u32).wrapping_add(0x00000200)); c.vf[23] = [a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32]; }
 r[AT] = 0x000000003a800000;
 c.vf[1] = [r[AT] as u32, (r[AT] >> 32) as u32, h[AT] as u32, (h[AT] >> 32) as u32];
@@ -1659,9 +1659,9 @@ fm::<2, 15>(c, 21, 15, uycpu::vu0::bcast(c.vf[0][3]));
 r[AT] = sx(k.hi(c, 0x004add98));
 r[AT] = add32(r[AT], k.lo(c, 0x004add9c) as u64);
 { let (a, b) = c.rd128((r[AT] as u32).wrapping_add(0x000000a0)); c.vf[23] = [a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32]; }
-{ let (a, b) = c.rd128((r[AT] as u32).wrapping_add(0x000000b0)); let (h, v) = if wide { (c.widen(a as u32), c.fov((a >> 32) as u32)) } else { (a as u32, (a >> 32) as u32) }; c.vf[24] = [h, v, b as u32, (b >> 32) as u32]; }
+{ let (a, b) = c.rd128((r[AT] as u32).wrapping_add(0x000000b0)); c.vf[24] = if wide { c.cull_view(a, b) } else { [a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32] }; }
 { let (a, b) = c.rd128((r[AT] as u32).wrapping_add(0x000001e0)); c.vf[25] = [a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32]; }
-{ let (a, b) = c.rd128((r[AT] as u32).wrapping_add(0x000001f0)); c.vf[26] = [a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32]; }
+{ let (a, b) = c.rd128((r[AT] as u32).wrapping_add(0x000001f0)); c.vf[26] = [a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32]; if wide { c.vf[26] = c.open_frustum(c.vf[26], c.vf[24][0], c.vf[24][1]); } }
 { let (a, b) = c.rd128((r[AT] as u32).wrapping_add(0x00000200)); c.vf[27] = [a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32]; }
 { let (a, b) = c.rd128(k.gp(c, gp, 0x004addb4)); c.vf[22] = [a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32]; }
 r[AT] = c.rd32(k.gp(c, gp, 0x004addb8)) as i32 as i64 as u64;

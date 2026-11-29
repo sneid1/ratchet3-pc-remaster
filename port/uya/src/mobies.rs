@@ -76,11 +76,47 @@ pub(crate) fn walk_times() -> [(&'static str, f64); 3] {
 }
 
 /// A primitive the EE writes into the frame's jobs itself (DIRECT GIF packets in REGLIST or PACKED mode: the shadows, the HUD),
-/// with the GS state it draws with: the registers of the context its PRIM names (CTXT, bit 9).
+/// with the GS state it draws with (`EeState`, read through `Deref`): the state is shared by every primitive drawn with it (the
+/// walk makes a new one only when a register of it changes), so a frame's 20,000 to 28,000 primitives (the sea's passes) are
+/// some 200 bytes each instead of 330 with the state copied into each. A change to a primitive's state (`DerefMut`) copies it.
 #[derive(Clone, Debug)]
 pub(crate) struct EePrim {
     /// The moby runs before it in the chain; `AFTER_EFFECTS` when it comes after the effect pass (program 6's runs).
     pub after: usize,
+    pub st: std::sync::Arc<EeState>,
+    /// The vertices as the GS kicks them: 1 for a point, 2 for a line or a sprite, 3 for a triangle.
+    pub verts: Verts,
+    /// The frame's back in a frame with no native world (`walk_into`: a trip's starfield): drawn across the picture's width, the
+    /// PS2's frame scaled to it whole and its top and bottom cut, as a front end's space scene is (`Native::render_screen`).
+    pub fill: bool,
+}
+
+impl std::ops::Deref for EePrim {
+    type Target = EeState;
+    fn deref(&self) -> &EeState {
+        &self.st
+    }
+}
+
+impl std::ops::DerefMut for EePrim {
+    fn deref_mut(&mut self) -> &mut EeState {
+        std::sync::Arc::make_mut(&mut self.st)
+    }
+}
+
+impl EePrim {
+    /// This primitive's copy with `verts` and its state changed by `f` (the port's own primitives made from the game's).
+    pub fn with(&self, verts: Verts, f: impl FnOnce(&mut EeState)) -> EePrim {
+        let mut st = (*self.st).clone();
+        f(&mut st);
+        EePrim { after: self.after, st: std::sync::Arc::new(st), verts, fill: self.fill }
+    }
+}
+
+/// The GS state an EE primitive draws with: the registers of the context its PRIM names (CTXT, bit 9), and what the jobs
+/// uploaded for its texture.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct EeState {
     pub prim: u64,
     pub frame: u64,
     pub zbuf: u64,
@@ -101,11 +137,6 @@ pub(crate) struct EePrim {
     pub clut: Option<Upload>,
     /// TEXA (the alpha of the 16- and 24-bit formats' colours) as the jobs last set it (None: none has).
     pub texa: Option<u64>,
-    /// The vertices as the GS kicks them: 1 for a point, 2 for a line or a sprite, 3 for a triangle.
-    pub verts: Verts,
-    /// The frame's back in a frame with no native world (`walk_into`: a trip's starfield): drawn across the picture's width, the
-    /// PS2's frame scaled to it whole and its top and bottom cut, as a front end's space scene is (`Native::render_screen`).
-    pub fill: bool,
 }
 
 /// A primitive's vertices (1 to 3), held in the primitive itself: the sea's passes give 20,000 primitives a frame, each of which
@@ -354,7 +385,7 @@ struct PreparedRun {
 struct SkinOut {
     positions: Vec<[i16; 3]>,
     normals: Vec<[f32; 3]>,
-    terms: Vec<[f32; 2]>,
+    terms: Vec<[f32; 2]>, // empty unless UYA_LIT_STATS compares them (`moby_lit_of`)
     flat: usize,
     /// The record's light section.
     lights: uyafmt::moby::JobLights,
@@ -514,7 +545,7 @@ fn moby_lit_of(run_index: u32, light_rows: &mut [[f32; 4]; 4], stats: &mut LitSt
             _ => e.max(0.0),
         }
     };
-    let count = sk.normals.len().min(sk.terms.len());
+    let count = sk.normals.len();
     let mut done = 0;
     // Four vertices at a time, each operation of the one-at-a-time code below in its order on each (so that the compiler can make
     // SIMD operations of them, which are the same IEEE operations on each lane).
@@ -537,7 +568,7 @@ fn moby_lit_of(run_index: u32, light_rows: &mut [[f32; 4]; 4], stats: &mut LitSt
         }
         done += 4;
     }
-    out.extend(sk.normals[done..count].iter().zip(&sk.terms[done..count]).enumerate().map(|(i, (v, game))| {
+    out.extend(sk.normals[done..count].iter().enumerate().map(|(i, v)| {
         let i = done + i;
         // Into the world, reversed: the skin job dots the directions turned into the model's frame and negated.
         let w = [0, 1, 2].map(|k| -(inv[k][0] * v[0] as f64 + inv[k][1] * v[1] as f64 + inv[k][2] * v[2] as f64) as f32);
@@ -551,6 +582,7 @@ fn moby_lit_of(run_index: u32, light_rows: &mut [[f32; 4]; 4], stats: &mut LitSt
             term(rn[0] * d[0] + rn[1] * d[1] + rn[2] * d[2], wrap)
         });
         if stats_on {
+            let game = sk.terms[i];
             let back = crate::lighting::terms_of(&lights, word, w.map(|x| -x));
             for (e, s) in stats.error.iter_mut().zip([s, back]) {
                 *e += ((s[0] - game[0]).abs() + (s[1] - game[1]).abs()) as f64 / 2.0;
@@ -672,13 +704,15 @@ pub(crate) struct EeGs {
     queue: [GsVertex; 3],
     /// How many of `queue` are the current primitive's so far.
     queued: usize,
+    /// The state of the last primitive kicked, shared by the next ones while it stays the same (`EePrim::st`).
+    state: Option<std::sync::Arc<EeState>>,
 }
 
 impl EeGs {
     /// The GS state when the moby pass starts (the traced frame's stream): FRAME_1 0x800F4, ALPHA_1 0x8044 and TEST_1 0x5B00C.
     pub(crate) fn start() -> EeGs {
         let c1 = Ctx { frame: 0x800F4, test: TEST_OPEN, alpha: 0x8044, ..Ctx::default() };
-        EeGs { prim: 0, ctx: [c1, Ctx::default()], bitbltbuf: 0, trxpos: 0, trxreg: 0, transfers: Vec::new(), passes: 0, uploads: HashMap::new(), upload_cache: None, images: Vec::new(), image_left: 0, image_dbp: 0, image_started: false, image_up: Upload { src: 0, psm: 0, w: 0, h: 0, regs: None }, rgba: [0; 4], q: 1.0, texa: None, fogcol: None, held_q: 1.0, st_writes: 0, st: [0.0; 2], uv: [0.0; 2], queue: [NO_VERTEX; 3], queued: 0 }
+        EeGs { prim: 0, ctx: [c1, Ctx::default()], bitbltbuf: 0, trxpos: 0, trxreg: 0, transfers: Vec::new(), passes: 0, uploads: HashMap::new(), upload_cache: None, images: Vec::new(), image_left: 0, image_dbp: 0, image_started: false, image_up: Upload { src: 0, psm: 0, w: 0, h: 0, regs: None }, rgba: [0; 4], q: 1.0, texa: None, fogcol: None, held_q: 1.0, st_writes: 0, st: [0.0; 2], uv: [0.0; 2], queue: [NO_VERTEX; 3], queued: 0, state: None }
     }
 
     /// The GIF data of one DIRECT (`n` quadwords; `qw(q)` its quadword q, `addr(q)` its EE address): register writes, the EE's
@@ -823,6 +857,12 @@ impl EeGs {
 
     /// A register write (64-bit value as REGLIST and A+D give it); a drawing kick appends the primitive to `out`.
     fn write(&mut self, reg: u64, v: u64, after: usize, out: &mut Vec<(usize, EePrim)>) {
+        // A register of the primitives' state (`EeState`): the next primitive makes it again.
+        match reg {
+            0x06..=0x09 | 0x14..=0x19 | 0x34..=0x37 | 0x3b | 0x40..=0x43 | 0x47 | 0x48 | 0x4c..=0x4f => self.state = None,
+            0x00 if self.prim != v & 0x7ff => self.state = None,
+            _ => {}
+        }
         match reg {
             0x00 => {
                 self.prim = v & 0x7ff;
@@ -899,6 +939,7 @@ impl EeGs {
     fn upload(&mut self, dbp: u32, up: Upload) {
         self.uploads.insert(dbp, up);
         self.upload_cache = None;
+        self.state = None;
     }
 
     fn vertex(&mut self, v: u64, z: f64, f: u32, kick: bool, after: usize, out: &mut Vec<(usize, EePrim)>) {
@@ -915,36 +956,44 @@ impl EeGs {
             return;
         }
         if kick {
-            let c = self.ctx[(self.prim >> 9 & 1) as usize];
-            let (texels, clut) = match self.upload_cache {
-                Some((t, a, b)) if t == c.tex0 => (a, b),
-                _ => {
-                    let a = self.uploads.get(&((c.tex0 & 0x3fff) as u32)).copied();
-                    let b = self.uploads.get(&((c.tex0 >> 37 & 0x3fff) as u32)).copied();
-                    self.upload_cache = Some((c.tex0, a, b));
-                    (a, b)
+            // The state the last primitive drew with while no register of it or upload changed since (`write`, `upload`), else
+            // a new one: the sea's thousands of triangles share a few.
+            let st = match &self.state {
+                Some(s) => s.clone(),
+                None => {
+                    let c = self.ctx[(self.prim >> 9 & 1) as usize];
+                    let (texels, clut) = match self.upload_cache {
+                        Some((t, a, b)) if t == c.tex0 => (a, b),
+                        _ => {
+                            let a = self.uploads.get(&((c.tex0 & 0x3fff) as u32)).copied();
+                            let b = self.uploads.get(&((c.tex0 >> 37 & 0x3fff) as u32)).copied();
+                            self.upload_cache = Some((c.tex0, a, b));
+                            (a, b)
+                        }
+                    };
+                    let now = EeState {
+                        prim: self.prim,
+                        frame: c.frame,
+                        zbuf: c.zbuf,
+                        test: c.test,
+                        alpha: c.alpha,
+                        tex0: c.tex0,
+                        clamp: c.clamp,
+                        tex1: c.tex1,
+                        mip: c.mip,
+                        xyoffset: c.xyoffset,
+                        scissor: c.scissor,
+                        xyoffset1: self.ctx[0].xyoffset,
+                        texels,
+                        clut,
+                        texa: self.texa,
+                    };
+                    let s = std::sync::Arc::new(now);
+                    self.state = Some(s.clone());
+                    s
                 }
             };
-            out.push((0, EePrim {
-                after,
-                prim: self.prim,
-                frame: c.frame,
-                zbuf: c.zbuf,
-                test: c.test,
-                alpha: c.alpha,
-                tex0: c.tex0,
-                clamp: c.clamp,
-                tex1: c.tex1,
-                mip: c.mip,
-                xyoffset: c.xyoffset,
-                scissor: c.scissor,
-                xyoffset1: self.ctx[0].xyoffset,
-                texels,
-                clut,
-                texa: self.texa,
-                verts: Verts { n: self.queued as u8, v: self.queue },
-                fill: false,
-            }));
+            out.push((0, EePrim { after, st, verts: Verts { n: self.queued as u8, v: self.queue }, fill: false }));
         }
         match ty {
             // A line strip and a triangle strip keep their last vertices, a fan its first and last.
@@ -1259,6 +1308,7 @@ pub(crate) fn walk_into(jobs: &crate::jobs::FrameJobs, boot: &uyafmt::boot::Boot
                     // the EE's last too (a cutscene draws the moby pass into a texture). The registers the pass does not follow
                     // are counted from here.
                     gs.ctx[0].alpha = EeGs::start().ctx[0].alpha;
+                    gs.state = None;
                     (other, textured) = (None, false);
                 }
                 // Packet A is the block that sends the strip list (UNPACK to 0x12D); its texture coordinates (UNPACK to 0xC2) are
@@ -1857,16 +1907,22 @@ const MATCH_UNITS: f32 = 4.0;
 impl LastRun {
     /// The Phoenix hangar has reversed instances of the same mesh with nearly coincident origins.
     /// Rank candidates by corresponding vertex travel, and discard discontinuities even if only one candidate survived culling.
-    fn match_score(&self, origin: [f32; 3], places: &[[f32; 3]]) -> Option<f32> {
+    /// `gap`: the fields between the frame this run is from and the one matched (1 for consecutive fields); the origin may have
+    /// moved `MATCH_UNITS` a field, and each vertex `MATCH_UNITS` a field (at most three fields' worth) more than the origin did
+    /// (a turning run's vertices move beyond its origin: a fan spinning in place moves its blades over a gap of two as two
+    /// fields): 4, 8, 12 and 12 units at gaps 1 to 4, so the twins' vertices, 16 units apart, are rejected at any gap.
+    fn match_score(&self, origin: [f32; 3], places: &[[f32; 3]], gap: u64) -> Option<f32> {
         let distance2 = |a: [f32; 3], b: [f32; 3]| (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>();
-        let limit = MATCH_UNITS * MATCH_UNITS;
-        if places.len() != self.places.len() || !(distance2(self.origin, origin) <= limit) {
+        let limit = (MATCH_UNITS * gap as f32).powi(2);
+        let origin_travel = distance2(self.origin, origin);
+        if places.len() != self.places.len() || !(origin_travel <= limit) {
             return None;
         }
+        let reach = origin_travel.sqrt() + MATCH_UNITS * gap.min(3) as f32;
         let mut score = 0.0;
         for (&old, &new) in self.places.iter().zip(places) {
             let travel = distance2(old, new);
-            if !(travel <= limit) {
+            if !(travel.sqrt() <= reach) {
                 return None;
             }
             score += travel;
@@ -1882,10 +1938,12 @@ fn hangar_twins_match_the_same_side_across_fields() {
     let left = LastRun { pa: 1, origin, places: vec![[149.0, 95.6, 112.0], [151.0, 95.6, 117.0]] };
     let right = LastRun { pa: 1, origin: opposite, places: vec![[165.0, 95.6, 112.0], [163.0, 95.6, 117.0]] };
     // The other instance has the nearer origin. It must also be rejected when the correct history is absent.
-    assert!(right.match_score(opposite, &left.places).is_none());
-    assert!(left.match_score(origin, &right.places).is_none());
-    assert_eq!(left.match_score(opposite, &left.places), Some(0.0));
-    assert_eq!(right.match_score(origin, &right.places), Some(0.0));
+    for gap in 1..=4 {
+        assert!(right.match_score(opposite, &left.places, gap).is_none(), "gap {gap}");
+        assert!(left.match_score(origin, &right.places, gap).is_none(), "gap {gap}");
+        assert_eq!(left.match_score(opposite, &left.places, gap), Some(0.0), "gap {gap}");
+        assert_eq!(right.match_score(origin, &right.places, gap), Some(0.0), "gap {gap}");
+    }
 }
 
 /// Where the GS puts a moby vertex (skinned position `p`, the run's rows `u`), back in the world: the program sends X =
@@ -2069,6 +2127,12 @@ fn moby_key(t: &uyafmt::moby::TextureSetup, rec: &[u8; 16], src: u32, specials: 
 }
 
 impl Mobies {
+    /// The last frame's runs forgotten: a world frame without moby runs came after it, so the frames after it match their runs to
+    /// none (`last` would otherwise be older than the camera's last world frame, `native.rs`'s `last_world`).
+    pub(crate) fn forget(&mut self) {
+        self.last = None;
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, layout: &wgpu::BindGroupLayout, iso: &str, level: usize, classes: Vec<Option<MobyClass>>, records: &[uyafmt::core::ClassRecord], textures: &[uyafmt::core::Texture], specials: u32) -> Result<Mobies, String> {
         let mut by_packet = HashMap::new();
@@ -2380,13 +2444,14 @@ impl Mobies {
                             _ => positions.len(),
                         };
                         let is_rigid = rigid.is_some();
-                        let terms = normals.iter().map(|v| {
+                        // The skin job's light terms are read only for UYA_LIT_STATS (`moby_lit_of`).
+                        let terms = if lit_stats() { normals.iter().map(|v| {
                             let len = if is_rigid { 1.0 } else { (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(f32::MIN_POSITIVE) };
                             [0, 1].map(|k| {
                                 let d = (dirs[0][k] * v[0] + dirs[1][k] * v[1] + dirs[2][k] * v[2]) / len;
                                 if is_rigid { d.max(0.0) } else { d.max(d * wrap[k]) }
                             })
-                        }).collect();
+                        }).collect() } else { Vec::new() };
                         let positions_at = dest + (4 * mesh.vertices as usize).div_ceil(16) as u32 * 16;
                         self.put_skinned(positions_at, std::sync::Arc::new(SkinOut { positions, normals, terms, flat, lights }));
                         continue;
@@ -2433,17 +2498,20 @@ impl Mobies {
                     // The skin job's light terms: the normal dotted with the record's light rows (times 1 / its length for the
                     // skinned layout), max(d, d min(wrap, 0)) skinned, max(d, 0) rigid.
                     let rigid = out.uvs.is_some();
-                    let terms = out
-                        .normals
-                        .iter()
-                        .map(|v| {
-                            let len = if rigid { 1.0 } else { (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(f32::MIN_POSITIVE) };
-                            [0, 1].map(|k| {
-                                let d = (dirs[0][k] * v[0] + dirs[1][k] * v[1] + dirs[2][k] * v[2]) / len;
-                                if rigid { d.max(0.0) } else { d.max(d * wrap[k]) }
+                    let terms = if lit_stats() {
+                        out.normals
+                            .iter()
+                            .map(|v| {
+                                let len = if rigid { 1.0 } else { (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(f32::MIN_POSITIVE) };
+                                [0, 1].map(|k| {
+                                    let d = (dirs[0][k] * v[0] + dirs[1][k] * v[1] + dirs[2][k] * v[2]) / len;
+                                    if rigid { d.max(0.0) } else { d.max(d * wrap[k]) }
+                                })
                             })
-                        })
-                        .collect();
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                     let out = std::sync::Arc::new(SkinOut { positions: out.positions, normals: out.normals, terms, flat, lights });
                     self.skin_kept.entry(pb).or_default().push((key.clone(), out.clone()));
                     self.put_skinned(positions_at, out);
@@ -2535,9 +2603,13 @@ impl Mobies {
         });
         drop(parts);
         let pick = crate::surfaces::Pick::new(cam);
-        // The runs of the field before, by mesh, each taken by at most one run of this frame; and this frame's runs of the native
-        // picture (index, origin) to keep for the next.
-        let last = self.last.take().filter(|l| track && l.field + 1 == field);
+        // The runs of the last frame these mobies ran in (at most `replay::MAX_GAP` fields before), by mesh, each taken by at most
+        // one run of this frame; and this frame's runs of the native picture (index, origin) to keep for the next.
+        let last = self.last.take().filter(|l| track && l.field < field && field - l.field <= crate::replay::MAX_GAP);
+        // The fields since it: the pictures between this frame and the one before (`native.rs` interpolates the camera across gaps up
+        // to `replay::MAX_GAP`) draw each moby from where that frame had it, so a run that moved up to `MATCH_UNITS` a field is the
+        // same run that far times the gap.
+        let gap = last.as_ref().map_or(1, |l| field - l.field);
         let mut by_mesh: HashMap<u32, Vec<usize>> = HashMap::new();
         if let Some(l) = &last {
             for (k, r) in l.runs.iter().enumerate() {
@@ -2688,7 +2760,8 @@ impl Mobies {
                 // one point natively: level 30's water is four instances whose shared edges are 0.015 GS pixels apart in float and
                 // one 12.4 value on the GS (field 40500: 238.5034 and 238.5186, both 238.5).
                 let world = |p: [i16; 3]| -> [f32; 3] { world_at(&u, &ci, cam.eye, vf23x, vf22, p) };
-                // The run of the field before this one continues (`MATCH_UNITS`), for the native picture's runs.
+                // The run of the last frame these mobies ran in (`gap` fields before) that this one continues (`MATCH_UNITS`), for the
+                // native picture's runs.
                 let mut before: Option<&LastRun> = None;
                 if window.is_none() && track {
                     let origin = world([0, 0, 0]);
@@ -2696,7 +2769,7 @@ impl Mobies {
                     if let Some(l) = &last {
                         let best = by_mesh.get(&pa).into_iter().flatten().copied()
                             .filter(|&k| !taken[k])
-                            .filter_map(|k| l.runs[k].match_score(origin, places).map(|score| (k, score)))
+                            .filter_map(|k| l.runs[k].match_score(origin, places, gap).map(|score| (k, score)))
                             .min_by(|a, b| a.1.total_cmp(&b.1));
                         if let Some((k, _)) = best {
                             taken[k] = true;
