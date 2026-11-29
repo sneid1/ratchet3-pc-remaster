@@ -13,7 +13,7 @@
 //! A register outside these stops the game with its address.
 
 use crate::{Cpu, Ext, Machine};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
 /// One job for the renderer, in kick order: a VIF1 chain (its words in DMA order with the TTE words, a mark per block start
@@ -608,6 +608,10 @@ pub fn read(c: &mut Cpu, p: u32, n: u32) -> u64 {
         0x1200_1080 => h.walk.siglblid(),
         // Past the scratchpad the space is unmapped: the console reads nothing, so does the port.
         0x0200_4000..=0x0fff_ffff => 0,
+        0x1e00_0000..=0x1fff_ffff => {
+            rom_stray(p, n, "read", at.ra);
+            0
+        }
         _ => unknown(p, n, "read", at),
     };
     let sh = (p & 7) * 8;
@@ -640,6 +644,24 @@ impl At {
     }
 }
 
+/// The stray accesses to the ROM window logged so far (`rom_stray`).
+static ROM_STRAYS: AtomicU32 = AtomicU32::new(0);
+
+/// An access to the ROM window, physical 0x1E00_0000 to 0x1FFF_FFFF: the kernel's TLB maps it uncached and writable (its last
+/// entry, two 16 MB pages over ROM1 and ROM2 from 0x1E00_0000 and the boot ROM from 0x1FC0_0000), so a store there reaches the
+/// console's bus, and the ROMs drop what is written. The port holds none of the ROMs' bytes and the game reads none of them on
+/// purpose: a read there gives nothing, as one of the unmapped space past the scratchpad does. The game comes here only through a
+/// stray pointer: level 12's Flux Rifle trail (0x348880, ra 0x3488C0) took one from its buffer table in the trail pool the
+/// weapons share (0x2D1750, two slots; the rifle's code checks it still holds its slot, other weapons keep a pointer into theirs
+/// and write through it unchecked), stored its points at 0x1EEEF170 and read them back. The console drops them and the game goes
+/// on, the trail drawn from nothing; the port did not answer the address and stopped the game. The first 8 of a run are logged.
+#[cold]
+fn rom_stray(p: u32, n: u32, what: &str, ra: u32) {
+    if ROM_STRAYS.fetch_add(1, Ordering::Relaxed) < 8 {
+        println!("hardware: the game's {n}-byte {what} at {p:08x} (ra {ra:08x}) is in the ROM window: the console's ROM drops a write and the port reads nothing");
+    }
+}
+
 #[cold]
 fn unknown(p: u32, n: u32, what: &str, at: At) -> u64 {
     let regs: Vec<String> = (1..32).map(|k| format!("r{k} {:x}/{:x}", at.r[k] as u32, at.rh[k] as u32)).collect();
@@ -654,6 +676,10 @@ pub fn read128(c: &mut Cpu, p: u32) -> (u64, u64) {
         // The unmapped physical space from the scratchpad's end (0x0200_4000) to the devices (0x1000_0000): the console ignores what is written and
         // reads nothing, so does the port.
         0x0200_4000..=0x0fff_ffff => (0, 0),
+        0x1e00_0000..=0x1fff_ffff => {
+            rom_stray(p, 16, "read", c.r[31] as u32);
+            (0, 0)
+        }
         _ => (read(c, p, 8), read(c, p + 8, 8)),
     }
 }
@@ -683,6 +709,7 @@ pub fn write128(c: &mut Cpu, p: u32, lo: u64, hi: u64) {
         }
         // The unmapped physical space between the scratchpad and the devices: the console ignores what is written there, so does the port.
         0x0200_4000..=0x0fff_ffff => {}
+        0x1e00_0000..=0x1fff_ffff => rom_stray(p, 16, "write", c.r[31] as u32),
         _ => panic!("hardware 16-byte write at {p:08x} (ra {:08x}, sp {:08x}): a register the port does not answer", c.r[31] as u32, c.r[29] as u32),
     }
 }
@@ -777,6 +804,7 @@ pub fn write(c: &mut Cpu, p: u32, n: u32, v: u64) {
         0x1200_1080 => *m.hw.walk.siglblid_mut() = v,
         // The unmapped physical space between the scratchpad and the devices: the console ignores what is written there, so does the port.
         0x0200_4000..=0x0fff_ffff => {}
+        0x1e00_0000..=0x1fff_ffff => rom_stray(p, n, "write", at.ra),
         _ => {
             unknown(p, n, "write", at);
         }
