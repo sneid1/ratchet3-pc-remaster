@@ -2292,7 +2292,7 @@ dependencies = [
 
 [[package]]
 name = "uya"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "ab_glyph",
  "bytemuck",

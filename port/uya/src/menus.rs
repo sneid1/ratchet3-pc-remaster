@@ -324,6 +324,9 @@ const PAUSE_LIST_ACTIVE: usize = 0x58;
 const MENU_MODES: [u32; 2] = [3, 5];
 /// The game's current mode in play (`MenuGlobals::current`; 2 is a cutscene, 4 the quick select, 6 the ship).
 const PLAY_MODE: u32 = 0;
+/// The front ends' level_change_request (gp - 0x6D3C; both store it at +0x30 of their copy of func_0038E5B8, which a level's
+/// `MenuGlobals::level_change` names): 1 from NEW GAME's or LOAD GAME's request until the level's code comes in over the front end.
+const FRONT_END_LEVEL_CHANGE: u32 = 0x1D_5B74;
 /// The menus' sounds (play_ui_sound's ids, `MenuGlobals::ui_sound`): a cursor's step, and a choice.
 const CURSOR_SOUND: u32 = 3;
 const CHOICE_SOUND: u32 = 4;
@@ -776,6 +779,18 @@ impl Menus {
     /// Whether the game is in its front end.
     fn front_end(ram: &[u8]) -> bool {
         matches!(r32(ram, crate::LEVEL_CURRENT as usize), 0 | u32::MAX)
+    }
+
+    /// Whether a level change runs: the program in RAM has asked for a level (its level_change_request: the front ends' at
+    /// `FRONT_END_LEVEL_CHANGE`, a level's at `MenuGlobals::level_change`), or the next level's code is not yet all in RAM (the
+    /// level named, its code still coming in over the last program's). The word is the program's own: read at the most levels'
+    /// address, level 12's battle missions menu (7 there) ran unpaced as a level change for as long as it was up, ten minutes
+    /// at 3,400 fields a second with its music looping (RecompLauncher report 167751).
+    pub fn level_change(&self, ram: &[u8]) -> bool {
+        if Menus::front_end(ram) {
+            return r32(ram, FRONT_END_LEVEL_CHANGE as usize) != 0;
+        }
+        self.globals(ram).is_none_or(|g| r32(ram, g.level_change as usize) != 0)
     }
 
     /// The game's current mode while a level's own code is in RAM (`MenuGlobals::current`).

@@ -219,13 +219,6 @@ fn request_scene(m: &mut uyart::Machine, record: u32) -> Result<String, String> 
 /// The game's current mode while a cutscene plays (`menus::Menus::game_mode`), its in-engine cutscenes' SCENE records.
 const CUTSCENE_MODE: u32 = 2;
 
-/// level_change_request (gp - 0x623C, the same word for the front ends and every level: request_level_change sets it, the level
-/// change clears it once the new level runs): 1 from the request (a travel, the front end's NEW GAME or LOAD GAME, a warp) to the
-/// new level's first field, about 400 fields from Veldin to Florana, in which the game's code takes 1.6 ms a field. With FAST
-/// LOADING on those fields run unpaced (PLAN 10): the game does the same, sooner; a picture is drawn when the renderer is free
-/// and the sound made meanwhile is not played (`audio.rs`: what does not fit the ring is dropped).
-const LEVEL_CHANGE_REQUEST: u32 = 0x1D_6674;
-
 /// The mouse aim (PLAN 10; always on with the keyboard and mouse, the player, 15 November 2026: "Aiming fixes shouldnt be
 /// optional"). The game has a lock-strafe camera of its own (its Options' CAMERA, camera_setting 0x1439F4: 0 third person, 1
 /// lock-strafe, 2 first person): the hero's free-look camera (fps_cam, 0x1A6120) turned by the right stick, the hero facing
@@ -1046,8 +1039,11 @@ pub(super) fn game(iso: &str, (presses, clicks, warps, mice): (&[(u64, u16, u64)
         if scene.is_some_and(|c| !crate::seen::may_skip(c)) {
             pad.buttons = 0;
         }
-        // Fast loading: a level change runs unpaced (`LEVEL_CHANGE_REQUEST`).
-        let changing = menus.settings.get("fast_loading") == 1 && rd32(&m.ram, LEVEL_CHANGE_REQUEST) != 0;
+        // Fast loading: a level change runs unpaced (`Menus::level_change`): from the request (a travel, the front end's NEW GAME or
+        // LOAD GAME, a warp) to the new level's first field, about 400 fields from Veldin to Florana, in which the game's code takes
+        // 1.6 ms a field (PLAN 10): the game does the same, sooner; a picture is drawn when the renderer is free and the sound made
+        // meanwhile is not played (`audio.rs`: what does not fit the ring is dropped).
+        let changing = menus.settings.get("fast_loading") == 1 && menus.level_change(&m.ram[..RAM]);
         match (changing, loading) {
             (true, None) => loading = Some((f, Instant::now())),
             (false, Some((f0, t0))) => {
@@ -1200,8 +1196,12 @@ pub(super) fn game(iso: &str, (presses, clicks, warps, mice): (&[(u64, u16, u64)
         // Whether the renderer is offered this field: on the plain path's pace (`play::PACE`, one field in N where the PC cannot
         // draw every one: a steady 30, 20 or 15 pictures a second), the fields between pass as fields the renderer was too busy
         // for do; a field it could not take is followed by the next, not by the next on the pace. A control command's last field
-        // is always offered.
-        let offered = settle || f >= offer_from;
+        // is always offered. A field that sends the GS nothing (no jobs, no uploads: the renderer draws nothing for it and the
+        // picture shown stays, `play::walk_ahead`) is not the pace's field: the next one that does is. A game that takes more than
+        // a field a frame draws on every other field, and on one field in 2 or 4 the pace could fall on the empty ones the whole
+        // time: a Steam Deck's game thread at 17 to 19 ms a field showed 2 to 5 pictures a second at one field in 4 and 3 at one in
+        // 3, its frame builder and GPU keeping 15 and 20 (public issue #11, v0.2.10).
+        let offered = settle || (f >= offer_from && !(jobs.is_empty() && own.is_empty()));
         // A free RAM buffer for the frame: only one at hand, paced or not (the renderer busy: the field is not drawn, and the game
         // does not wait for a renderer a frame late: it drops a picture, not game time). The game waits for a renderer held on one
         // frame for more than two fields (a level's load, a long build: `play::renderer_held`) for a field it offers, as on a

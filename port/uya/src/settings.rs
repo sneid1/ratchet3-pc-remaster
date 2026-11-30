@@ -330,7 +330,7 @@ pub const OPTIONS: &[Opt] = &[
         about: "How far the right stick is pushed before the camera turns. Raise it if the camera drifts with the stick let go.",
     },
     // PLAN 10: a level change (the travel between planets, a level's start from the front end) runs as fast as the PC goes
-    // instead of at the game's 59.94 fields a second (`rtgame.rs`, `LEVEL_CHANGE_REQUEST`): the game does the same, sooner. The
+    // instead of at the game's 59.94 fields a second (`rtgame.rs`, `Menus::level_change`): the game does the same, sooner. The
     // memory card's saves already run so (their messages are answered for the player and not shown).
     Opt {
         key: "fast_loading",

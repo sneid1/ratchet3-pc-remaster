@@ -26,6 +26,10 @@
 //!   it), which the sound code plays later.
 //! - func_L01_0049D7F0 (CONTROLS / CAMERA's ROTATION SPEED knob): `lui $v1` +0x0, `lw $v1` +0x4 the camera mode the screen sets
 //!   (0 to 2; Veldin's 0x1E0D50), whose rotation speed is the word at 0x1439C4 + 0x10 x the mode.
+//! - func_0038E5B8 (request_level_change; Veldin's 0x417DA0): `sw $v0, gp` +0x30 stores 1 in level_change_request, which the
+//!   next level's first field clears (its overlay brings the word in as 0). Most levels keep it at gp - 0x623C (0x1D6674); levels
+//!   12, 18, 26 and 29 at gp - 0x61EC and level 19 at gp - 0x61FC, where 0x1D6674 is another variable (7 on level 12's battle
+//!   missions menu). Both front ends keep theirs at gp - 0x6D3C (`FRONT_END_LEVEL_CHANGE` in uya's menus).
 //!
 //! The option lists' sliders (a pause's OPTIONS has SAVE, LOAD, CONTROLS / CAMERA, AUDIO / VISUAL and QUIT GAME, Cross only;
 //! the values are in those two sub-screens, both on list panel 0). AUDIO / VISUAL's rows are its table (Veldin 0x2EB078, 12 bytes
@@ -169,6 +173,8 @@ pub struct MenuGlobals {
     pub ui_sound: u32,
     /// CONTROLS / CAMERA's camera mode being set (the module doc), whose ROTATION SPEED its slider shows.
     pub controls_mode: u32,
+    /// level_change_request (the module doc): 1 from a level change's request to the next level's first field.
+    pub level_change: u32,
 }
 
 struct Func {
@@ -203,6 +209,7 @@ const ROWS_UPDATE: Func = Func { name: "func_L01_00480578", address: 0x48_0578, 
 const PAUSE_UPDATE: Func = Func { name: "func_L01_0047AF70", address: 0x47_AF70, size: 0x138 };
 const UI_SOUND: Func = Func { name: "func_0039FF28", address: 0x4A_7368, size: 0x90 };
 const ROTATION_KNOB: Func = Func { name: "func_L01_0049D7F0", address: 0x49_D7F0, size: 0xCC };
+const LEVEL_CHANGE: Func = Func { name: "func_0038E5B8", address: 0x41_7DA0, size: 0xCC };
 
 fn sext(w: u32) -> i64 {
     (w & 0xFFFF) as u16 as i16 as i64
@@ -309,6 +316,7 @@ pub fn from_overlay(reference: &Overlay, ov: &Overlay, gp: u32) -> Result<MenuGl
         rows: [record(&ROWS_UPDATE)?, gp_at(&ROWS_UPDATE, 0x3C)?, gp_at(&ROWS_UPDATE, 0x30)?, gp_at(&ROWS_UPDATE, 0x16C)?],
         ui_sound: start(&UI_SOUND)?,
         controls_mode: formed(ov, start(&ROTATION_KNOB)?, &ROTATION_KNOB, 0x0, None, 0x4)?,
+        level_change: gp_at(&LEVEL_CHANGE, 0x30)?,
     })
 }
 
