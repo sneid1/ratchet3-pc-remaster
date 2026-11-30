@@ -12,7 +12,8 @@
 //! - **The reflection** (`Reflections::mirror`, compute passes after the water's pass, so after everything the frame drew before
 //!   the water): every pixel of the picture whose point (the depth buffer's, the camera's ray at its view depth; the sky's, which
 //!   writes no depth, at infinity along its ray) is above the water is mirrored in the plane and put at the place the camera sees
-//!   its mirror image, in a reflection picture (half the native picture's size on low, its size on high). Where several land on
+//!   its mirror image, in a reflection picture (half the native picture's size on low, from the first pixel of each 2 x 2 block;
+//!   its size on high, from every pixel). Where several land on
 //!   one place, the one the eye sees first through the water wins: the lowest on the screen (the cameras are upright: what is
 //!   nearer the water along the reflected ray is lower on the screen), by an atomic maximum of (row + 1, column). A
 //!   place no pixel lands on takes its nearest neighbour's within a texel, else it reflects nothing there (what the picture does
@@ -192,8 +193,11 @@ fn view_z(d: f32) -> f32 {
 }
 
 // Each pixel above the water put where the camera sees its mirror image, the lowest on the screen winning.
-@compute @workgroup_size(8, 8) fn project(@builtin(global_invocation_id) id: vec3<u32>) {
+// Low mirrors the first pixel of each 2 x 2 block (`u.planes.z` 2: into a reflection of half the picture's size, as many pixels
+// a place as High's every pixel into one of its size); High every pixel.
+@compute @workgroup_size(8, 8) fn project(@builtin(global_invocation_id) gid: vec3<u32>) {
     let size = vec2<u32>(u.size.xy);
+    let id = gid.xy * u32(u.planes.z);
     if (id.x >= size.x || id.y >= size.y) {
         return;
     }
@@ -335,7 +339,7 @@ struct MirrorU {
     tan: [f32; 4],
     /// The picture's width and height, the reflection's.
     size: [f32; 4],
-    /// The depth buffer's near and far planes.
+    /// The depth buffer's near and far planes, and the picture's pixels a mirrored one stands for on each axis (`project`).
     planes: [f32; 4],
 }
 
@@ -491,7 +495,9 @@ impl Reflections {
         let (f, up) = (cam.forward, cam.up);
         let r = [f[1] * up[2] - f[2] * up[1], f[2] * up[0] - f[0] * up[2], f[0] * up[1] - f[1] * up[0]];
         let v4 = |a: [f32; 3]| [a[0], a[1], a[2], 0.0];
-        let u = MirrorU { eye: v4(cam.eye), f: v4(f), r: v4(r), u: v4(up), tan: [cam.tan[0], cam.tan[1], plane.h, plane.tol], size: [size.0 as f32, size.1 as f32, rs.0 as f32, rs.1 as f32], planes: [crate::native::NEAR, crate::native::FAR, 0.0, 0.0] };
+        // The picture's pixels a mirrored one stands for on each axis (`project`): Low's every other, High's every one.
+        let step = if q == 2 { 1 } else { 2 };
+        let u = MirrorU { eye: v4(cam.eye), f: v4(f), r: v4(r), u: v4(up), tan: [cam.tan[0], cam.tan[1], plane.h, plane.tol], size: [size.0 as f32, size.1 as f32, rs.0 as f32, rs.1 as f32], planes: [crate::native::NEAR, crate::native::FAR, step as f32, 0.0] };
         let ub = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("water reflection, mirrored"), contents: bytemuck::bytes_of(&u), usage: wgpu::BufferUsages::UNIFORM });
         let (pv, dv, tv) = (picture.create_view(&Default::default()), depth.create_view(&wgpu::TextureViewDescriptor { aspect: wgpu::TextureAspect::DepthOnly, ..Default::default() }), tex.create_view(&Default::default()));
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -510,7 +516,7 @@ impl Reflections {
         let mut p = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("water reflection, mirrored"), timestamp_writes: None });
         p.set_bind_group(0, &bg, &[]);
         p.set_pipeline(&self.project);
-        p.dispatch_workgroups(size.0.div_ceil(8), size.1.div_ceil(8), 1);
+        p.dispatch_workgroups(size.0.div_ceil(step).div_ceil(8), size.1.div_ceil(step).div_ceil(8), 1);
         p.set_pipeline(&self.resolve);
         p.dispatch_workgroups(rs.0.div_ceil(8), rs.1.div_ceil(8), 1);
     }

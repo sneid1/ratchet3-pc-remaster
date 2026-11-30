@@ -143,7 +143,7 @@ pub(crate) enum Cmd {
     /// The pass begun last ends.
     End,
     /// The picture copied into a texture of its size.
-    CopyPicture(wgpu::Texture, Option<wgpu::Texture>),
+    CopyPicture(wgpu::Texture, Option<wgpu::Texture>, Option<[u32; 4]>),
     /// A texture copied into another (`size` texels).
     Copy(wgpu::Texture, wgpu::Texture, (u32, u32)),
     /// The picture at the GS's size into the texture (`eedraw::Pipelines::downsample`, with its map).
@@ -715,14 +715,17 @@ pub(crate) fn play(cmds: &[Cmd], enc: &mut wgpu::CommandEncoder, t_out: &Target,
             // (`dlss::Upscaler::scaled_copy`).
             // On a GPU that cannot run DLSS the two are the same picture, and `snap` alone is copied: the GS blend reads it as its
             // destination (`native::ee_draw`), one copy of the whole picture a step fewer.
-            Cmd::CopyPicture(snap, dst) => {
+            // `reach` (`eedraw::Step::Draw::reach`): a GS blend reads its copy only at the pixels it draws, all within that rectangle,
+            // so without DLSS only the rectangle is copied.
+            Cmd::CopyPicture(snap, dst, reach) => {
                 if let Some(r) = ctx.profile {
                     r.count_draws("copies", 1 + dst.is_some() as u64);
                 }
+                let [x0, y0, x1, y1] = reach.filter(|_| std::ptr::eq(t, t_out)).unwrap_or([0, 0, t.size.0, t.size.1]);
                 let copy = |to: &wgpu::Texture, enc: &mut wgpu::CommandEncoder| enc.copy_texture_to_texture(
-                    wgpu::TexelCopyTextureInfo { texture: t.tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-                    wgpu::TexelCopyTextureInfo { texture: to, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-                    wgpu::Extent3d { width: t.size.0, height: t.size.1, depth_or_array_layers: 1 },
+                    wgpu::TexelCopyTextureInfo { texture: t.tex, mip_level: 0, origin: wgpu::Origin3d { x: x0, y: y0, z: 0 }, aspect: wgpu::TextureAspect::All },
+                    wgpu::TexelCopyTextureInfo { texture: to, mip_level: 0, origin: wgpu::Origin3d { x: x0, y: y0, z: 0 }, aspect: wgpu::TextureAspect::All },
+                    wgpu::Extent3d { width: x1 - x0, height: y1 - y0, depth_or_array_layers: 1 },
                 );
                 if let Some(dst) = dst {
                     copy(dst, enc);

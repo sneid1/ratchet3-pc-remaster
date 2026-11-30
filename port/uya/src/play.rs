@@ -1385,7 +1385,9 @@ const PLAIN_MOST: u32 = 4;
 ///   chosen at once from the first 30 pictures.
 ///   Halving the pictures halves the frame builder's and the GPU's work as well. A PC that cannot hold 60 holds its slower pace: the
 ///   faster one only after `PLAIN_FASTER_AFTER` with room (`PLAIN_CLEARED_AFTER` with half to spare), each doubled (up to 8 times, `Plain::backoff`)
-///   when a faster pace failed soon after it was taken and reset after `PLAIN_STABLE` without a failure; a gap (a load) and the pictures
+///   when a faster pace failed soon after it was taken and reset after `PLAIN_STABLE` without a failure; after `PLAIN_TRIAL_AFTER` at a
+///   slower pace that holds, the next faster one is tried whatever the times say (a GPU that lowers its clock with time to spare
+///   overstates its time at the slower pace); a gap (a load) and the pictures
 ///   of a menu leave `Holds` alone (reset), and every change is logged with the times and what each pace admits (the Steam Deck,
 ///   public issue #11: 30 and 60 a second within a hundred fields, a quarter to half of the pictures late).
 /// - Each picture is presented `latency` after its field began (the game's fields begin at its even rate): the presenter submits
@@ -1424,6 +1426,12 @@ struct Plain {
     /// When the pace last went faster, and when a faster pace last failed (the pace went slower within `PLAIN_STABLE` of it).
     raised: Option<Instant>,
     failed: Option<Instant>,
+    /// When the pace last changed, and whether the pace is a trial of a faster one (`PLAIN_TRIAL_AFTER`) not yet held for
+    /// `PLAIN_TRIAL_HOLDS`.
+    changed: Instant,
+    trial: bool,
+    /// The next trial's wait, `PLAIN_TRIAL_AFTER` times this.
+    trial_wait: u32,
     /// Since the last line: the pictures and of them those late (their world done after their time); when it began.
     counts: (u64, u64),
     since: Instant,
@@ -1471,6 +1479,21 @@ const PLAIN_CLEARED_AFTER: Duration = Duration::from_secs(6);
 /// How long a plain pace must stand to count as stable (`Plain::backoff` goes back to 1).
 const PLAIN_STABLE: Duration = Duration::from_secs(120);
 
+/// The plain path's trial of the next faster pace (`Plain::cadence`): taken after `PLAIN_TRIAL_AFTER` (times `Plain::backoff`) at a
+/// slower pace that holds, whatever the times there say. A GPU or CPU that lowers its clock when it has time to spare (the Steam
+/// Deck's) stretches its work toward each slower interval, so its times at the slower pace overstate what it needs at the faster:
+/// public issue #11's player, with every effect off, held 20 pictures a second on Florana at a GPU of 37 to 41 ms a picture, where
+/// with three effects on it had held 30 at 23 to 28. The trial goes back after `PLAIN_TRIAL_FAILS` failing (the times of the last
+/// second: for its first the slower pace's are among them, and the clock takes a moment to rise); after `PLAIN_TRIAL_HOLDS` it is a
+/// pace as any other. A trial that fails doubles the next one's wait (`Plain::trial_wait`, up to `PLAIN_TRIAL_MOST` times: a PC that
+/// cannot hold the faster pace stumbles for two seconds every eight minutes, once it has failed five), and one that holds puts it
+/// back; a trial leaves the faster pace's own backoff (`Plain::backoff`) alone. On this PC with the GPU's work at 8640 lines (37 ms a
+/// picture at Florana's start, which holds 20 a second), each failed trial was 2.0 s at 30 with about 60 pictures late.
+const PLAIN_TRIAL_AFTER: Duration = Duration::from_secs(30);
+const PLAIN_TRIAL_MOST: u32 = 16;
+const PLAIN_TRIAL_FAILS: Duration = Duration::from_secs(2);
+const PLAIN_TRIAL_HOLDS: Duration = Duration::from_secs(5);
+
 /// The times (ms) of the pictures of the last `RECENT`, each with when it was taken.
 #[derive(Default)]
 struct Recent(std::collections::VecDeque<(Instant, f64)>);
@@ -1512,10 +1535,10 @@ struct Holds {
 impl Holds {
     /// The pace after this picture: `slow` is what the recent times admit with the usual margin, `fast` with the margin a faster
     /// pace needs (no back and forth at the edge), `clear` with half the interval to spare. A slower pace is taken once `slow`
-    /// has been slower for `SLOWER_AFTER`. A faster one is taken once `fast` has been faster for `faster_after` (the timeline's three seconds; the plain path's `PLAIN_FASTER_AFTER` times its backoff), or once `clear`
+    /// has been slower for `slower_after` (`SLOWER_AFTER`; the plain path's trial of a faster pace `PLAIN_TRIAL_FAILS`). A faster one is taken once `fast` has been faster for `faster_after` (the timeline's three seconds; the plain path's `PLAIN_FASTER_AFTER` times its backoff), or once `clear`
     /// has been faster for `cleared_after` (half a second on the timeline; the plain path's `PLAIN_CLEARED_AFTER` times its backoff): a PC
     /// far from the edge (one a stall slowed) comes back at once on the timeline.
-    fn next(&mut self, now: Instant, pace: u32, slow: u32, fast: u32, clear: u32, faster_after: Duration, cleared_after: Duration) -> u32 {
+    fn next(&mut self, now: Instant, pace: u32, slow: u32, fast: u32, clear: u32, slower_after: Duration, faster_after: Duration, cleared_after: Duration) -> u32 {
         let held = |t: &mut Option<Instant>, on: bool, d: Duration| match on {
             true => now.duration_since(*t.get_or_insert(now)) >= d,
             false => {
@@ -1523,7 +1546,7 @@ impl Holds {
                 false
             }
         };
-        let slower = held(&mut self.failing, slow > pace, SLOWER_AFTER);
+        let slower = held(&mut self.failing, slow > pace, slower_after);
         let cleared = held(&mut self.clear, clear < pace, cleared_after);
         let faster = held(&mut self.passing, fast < pace, faster_after);
         if slower {
@@ -1540,7 +1563,7 @@ impl Holds {
 
 impl Plain {
     fn new() -> Plain {
-        Plain { pace: 1, latency: 0.0, arrivals: Default::default(), build: Default::default(), gpu: Default::default(), recent: Default::default(), present_ms: 1.0, last: None, last_at: None, holds: Holds::default(), settled: false, backoff: 1, raised: None, failed: None, counts: (0, 0), since: Instant::now() }
+        Plain { pace: 1, latency: 0.0, arrivals: Default::default(), build: Default::default(), gpu: Default::default(), recent: Default::default(), present_ms: 1.0, last: None, last_at: None, holds: Holds::default(), settled: false, backoff: 1, raised: None, failed: None, changed: Instant::now(), trial: false, trial_wait: 1, counts: (0, 0), since: Instant::now() }
     }
 
     /// Picture `field`'s time (its field began at `at`, the renderer's time on it `build_ms`), once its world is done on the GPU:
@@ -1632,23 +1655,38 @@ impl Plain {
         let most = build.max(gpu + self.present_ms) / 1e3;
         let pick = |share: f64| (1..=PLAIN_MOST).find(|&k| most <= share * k as f64 * FIELD_S).unwrap_or(PLAIN_MOST);
         let was = self.pace;
+        let now = Instant::now();
+        if self.trial && now.duration_since(self.changed) >= PLAIN_TRIAL_HOLDS {
+            (self.trial, self.trial_wait) = (false, 1);
+        }
+        let mut trial = false;
         if !self.settled {
             self.settled = true;
             self.pace = pick(0.95);
         } else {
-            self.pace = self.holds.next(Instant::now(), self.pace, pick(0.95), pick(0.90), pick(0.5), PLAIN_FASTER_AFTER * self.backoff, PLAIN_CLEARED_AFTER * self.backoff);
+            let slower_after = if self.trial { PLAIN_TRIAL_FAILS } else { SLOWER_AFTER };
+            self.pace = self.holds.next(now, self.pace, pick(0.95), pick(0.90), pick(0.5), slower_after, PLAIN_FASTER_AFTER * self.backoff, PLAIN_CLEARED_AFTER * self.backoff);
+            // The trial of the next faster pace, at a slower one that holds.
+            if self.pace == was && was > 1 && pick(0.95) <= was && now.duration_since(self.changed) >= PLAIN_TRIAL_AFTER * self.trial_wait {
+                self.pace = was - 1;
+                trial = true;
+            }
         }
         if self.pace != was {
-            let now = Instant::now();
             if self.pace < was {
-                self.raised = Some(now);
+                if !trial {
+                    self.raised = Some(now);
+                }
+            } else if self.trial {
+                self.trial_wait = (self.trial_wait * 2).min(PLAIN_TRIAL_MOST);
             } else if self.raised.is_some_and(|t| now.duration_since(t) < PLAIN_STABLE) {
                 self.backoff = (self.backoff * 2).min(8);
                 self.failed = Some(now);
             }
             self.holds = Holds::default();
+            (self.changed, self.trial) = (now, trial);
             PACE.store(self.pace, Ordering::Relaxed);
-            println!("play: field {field}: pictures of one field in {} ({:.0} a second), was {was}: the frame builder {build:.1} ms and the GPU {gpu:.1} ms (+ {:.1} ms the presenter) a picture (the last second's means); one field in {} admits them at 95 %, in {} at 90 %, in {} at half; a faster pace now needs {} s", self.pace, 1.0 / (self.pace as f64 * FIELD_S), self.present_ms, pick(0.95), pick(0.90), pick(0.5), PLAIN_FASTER_AFTER.as_secs() * self.backoff as u64);
+            println!("play: field {field}: pictures of one field in {} ({:.0} a second), was {was}{}: the frame builder {build:.1} ms and the GPU {gpu:.1} ms (+ {:.1} ms the presenter) a picture (the last second's means); one field in {} admits them at 95 %, in {} at 90 %, in {} at half; a faster pace now needs {} s", self.pace, 1.0 / (self.pace as f64 * FIELD_S), if trial { ", a trial" } else { "" }, self.present_ms, pick(0.95), pick(0.90), pick(0.5), PLAIN_FASTER_AFTER.as_secs() * self.backoff as u64);
         }
     }
 }
@@ -2373,7 +2411,7 @@ impl Timeline {
             self.settled = true;
             self.step = pick(0.93);
         } else {
-            self.step = self.holds.next(Instant::now(), self.step, pick(0.93), pick(0.75), pick(0.5), Duration::from_secs(3), Duration::from_millis(500));
+            self.step = self.holds.next(Instant::now(), self.step, pick(0.93), pick(0.75), pick(0.5), SLOWER_AFTER, Duration::from_secs(3), Duration::from_millis(500));
         }
         self.step = self.step.max(least);
         if self.step != was {

@@ -960,6 +960,9 @@ struct TriState {
     flat: bool,
     fbp: u32,
     snap: Option<u32>,
+    /// The copy `snap` is read only as the GS blend's destination (`Blend::Gs`), at each pixel drawn: the texture is no copy of a
+    /// frame buffer (`Step::Draw::reach`).
+    dst_only: bool,
     scissor: [u32; 4],
     size: (f32, f32),
     map: Option<([f64; 2], [f64; 2])>,
@@ -1340,6 +1343,8 @@ fn tri_state(p: &EePrim, screen: bool, flat: bool, full: bool, swapped: Option<u
     let decal = decal(p);
     let tbp = (p.tex0 & 0x3fff) as u32;
     let sampled = (p.prim & 0x10 != 0 && tbp % 32 == 0 && matches!(p.tex0 >> 20 & 0x3f, 0 | 2)).then_some(buffer(p.tex0 >> 5, p.tex0 >> 14)).filter(|b| *b == MAIN || tex.targets.contains_key(b));
+    // Whether the texture is read from a copy made before the draw (`copy` below): the buffer drawn into, or the main frame.
+    let sampled_copy = sampled.is_some_and(|b| b == fbp || b == MAIN);
     let texture = if p.prim & 0x10 == 0 {
         tex.white
     } else if let Some(b) = sampled {
@@ -1548,7 +1553,8 @@ fn tri_state(p: &EePrim, screen: bool, flat: bool, full: bool, swapped: Option<u
             [px(a[0].min(b[0]), size.0), px(a[1].min(b[1]), size.1), px(a[0].max(b[0]), size.0), px(a[1].max(b[1]), size.1)]
         }
     };
-    Ok(TriState { key, set, screen, flat, fbp, snap, scissor, size, map, decal, window, wide })
+    let dst_only = matches!(blend, Blend::Gs(..)) && !sampled_copy;
+    Ok(TriState { key, set, screen, flat, fbp, snap, dst_only, scissor, size, map, decal, window, wide })
 }
 
 /// A point of the main frame's 2D layer (normalised device coordinates as `Projection::ndc` maps the frame across the picture)
@@ -1741,7 +1747,10 @@ pub(crate) enum Step {
     /// failing pixel writes nothing); in the picture's own coordinates when `screen` is set (2D); into frame buffer `target`
     /// (`MAIN` or one of `EeTextures::targets`), reading a copy of buffer `snap` made just before, inside `scissor` (SCISSOR_1
     /// in the target's pixels: x0, y0, x1, y1); at the GS's positions with the GS's depth when `flat` is set (`TriState::flat`).
-    Draw { draws: Vec<Draw>, set: u16, screen: bool, flat: bool, target: u32, snap: Option<u32>, scissor: [u32; 4] },
+    /// `reach`: for a draw into the main frame whose copy is read only as its GS blend's destination (`TriState::dst_only`), the
+    /// rectangle of the picture (x0, y0, x1, y1, within `scissor`) holding every pixel its triangles can draw, from the frame's
+    /// own view (empty when none can): only that much of the copy is ever read.
+    Draw { draws: Vec<Draw>, set: u16, screen: bool, flat: bool, target: u32, snap: Option<u32>, scissor: [u32; 4], reach: Option<[u32; 4]> },
     /// The water reflections (`reflections.rs`) over a pass's level water triangles drawn so far: a range of `EeDraw::water`.
     Reflect(std::ops::Range<u32>),
     /// Each pixel's depth into the main frame's alpha (Aquatos' distance blur, `DepthAlpha`).
@@ -1781,7 +1790,7 @@ enum Raw {
     Zero(std::ops::Range<u32>),
     Count(Vec<ObjVertex>, Vec<ObjVertex>),
     Darken(std::ops::Range<u32>, u8),
-    Draw(Vec<(Key, std::ops::Range<u32>)>, u16, bool, bool, u32, Option<u32>, [u32; 4]),
+    Draw(Vec<(Key, std::ops::Range<u32>)>, u16, bool, bool, u32, Option<u32>, [u32; 4], bool),
     Reflect(std::ops::Range<u32>),
     DepthAlpha(DepthAlpha),
 }
@@ -1977,14 +1986,14 @@ pub(crate) fn build(prims: &[(usize, EePrim)], transfers: &[crate::mobies::Trans
                             v.extend([c(x, y), c(x + 64.0, y), c(x, y + 32.0), c(x + 64.0, y), c(x + 64.0, y + 32.0), c(x, y + 32.0)]);
                         }
                         triangles += v.len() / 3;
-                        raw.push((at, Raw::Draw(vec![(key, runs.run(&v))], 256, true, false, MAIN, None, [0, 0, tex.size.0, tex.size.1])));
+                        raw.push((at, Raw::Draw(vec![(key, runs.run(&v))], 256, true, false, MAIN, None, [0, 0, tex.size.0, tex.size.1], false)));
                     }
                     // Any other picture into the main frame (the front end's art behind its menus): its pixels over the frame's
                     // pixels it covers, as the GS writes them.
                     Ok(_) => match picture(t, tex, boot, ram, device, queue, layout) {
                         Ok(v) => {
                             triangles += v.1.len() / 3;
-                            raw.push((at, Raw::Draw(vec![(v.0, runs.run(&v.1))], v.2, true, false, MAIN, None, [0, 0, tex.size.0, tex.size.1])));
+                            raw.push((at, Raw::Draw(vec![(v.0, runs.run(&v.1))], v.2, true, false, MAIN, None, [0, 0, tex.size.0, tex.size.1], false)));
                         }
                         Err(e) => skip(e),
                     },
@@ -2136,7 +2145,7 @@ pub(crate) fn build(prims: &[(usize, EePrim)], transfers: &[crate::mobies::Trans
                         (true, _, Some(s)) => s,
                         _ => unreachable!("`triangle` leaves the state where it says"),
                     };
-                    let (key, set, screen, flat, target, snap, scissor) = (st.key, st.set, st.screen, st.flat, st.fbp, st.snap, st.scissor);
+                    let (key, set, screen, flat, target, snap, scissor, dst_only) = (st.key, st.set, st.screen, st.flat, st.fbp, st.snap, st.scissor, st.dst_only);
                     triangles += 1;
                     let tri = drawn.as_slice();
                     if let Some(pick) = pick.as_ref().filter(|_| target == MAIN) {
@@ -2175,11 +2184,11 @@ pub(crate) fn build(prims: &[(usize, EePrim)], transfers: &[crate::mobies::Trans
                             && prev[1].st == tri[0].st && prev[4].st == tri[2].st
                     };
                     match last {
-                        Some((_, Raw::Draw(d, s, sc, fl, tg, sn, sr))) if *s == set && *sc == screen && *fl == flat && *tg == target && *sn == snap && *sr == scissor && (snap != Some(target) || continues_blit(d)) => match d.last_mut() {
+                        Some((_, Raw::Draw(d, s, sc, fl, tg, sn, sr, dd))) if *s == set && *sc == screen && *fl == flat && *tg == target && *sn == snap && *sr == scissor && *dd == dst_only && (snap != Some(target) || continues_blit(d)) => match d.last_mut() {
                             Some((k, r)) if *k == key => runs.grow(r, tri),
                             _ => d.push((key, runs.run(tri))),
                         },
-                        _ => raw.push((at, Raw::Draw(vec![(key, runs.run(tri))], set, screen, flat, target, snap, scissor))),
+                        _ => raw.push((at, Raw::Draw(vec![(key, runs.run(tri))], set, screen, flat, target, snap, scissor, dst_only))),
                     }
                     if let Some(i) = index
                         && !swapped
@@ -2213,6 +2222,15 @@ pub(crate) fn build(prims: &[(usize, EePrim)], transfers: &[crate::mobies::Trans
     }
     // The shadow faces' counting lists after the rest.
     let mut vertices = runs.0;
+    // Each GS-blend draw's reach (`Step::Draw::reach`), from the draws' vertices before the counting lists go after them.
+    let view = cam.matrix();
+    let reaches: Vec<Option<[u32; 4]>> = raw
+        .iter()
+        .map(|(_, r)| match r {
+            Raw::Draw(d, _, screen, flat, target, snap, scissor, true) if *target == MAIN && *snap == Some(MAIN) => Some(reach(&vertices, d, *screen, *flat, &view, tex.size, *scissor)),
+            _ => None,
+        })
+        .collect();
     let mut put = |v: Vec<ObjVertex>| {
         let first = vertices.len() as u32;
         vertices.extend(v);
@@ -2220,7 +2238,8 @@ pub(crate) fn build(prims: &[(usize, EePrim)], transfers: &[crate::mobies::Trans
     };
     let steps = raw
         .into_iter()
-        .map(|(at, r)| {
+        .zip(reaches)
+        .map(|((at, r), reach)| {
             (
                 at,
                 match r {
@@ -2230,7 +2249,7 @@ pub(crate) fn build(prims: &[(usize, EePrim)], transfers: &[crate::mobies::Trans
                         Step::Count(u, put(d))
                     }
                     Raw::Darken(r, f) => Step::Darken(r, f),
-                    Raw::Draw(d, set, screen, flat, target, snap, scissor) => Step::Draw { draws: d.into_iter().map(|(key, r)| Draw { key, first: r.start, count: r.end - r.start }).collect(), set, screen, flat, target, snap, scissor },
+                    Raw::Draw(d, set, screen, flat, target, snap, scissor, _) => Step::Draw { draws: d.into_iter().map(|(key, r)| Draw { key, first: r.start, count: r.end - r.start }).collect(), set, screen, flat, target, snap, scissor, reach },
                     Raw::Reflect(r) => Step::Reflect(r),
                     Raw::DepthAlpha(d) => Step::DepthAlpha(d),
                 },
@@ -2239,6 +2258,54 @@ pub(crate) fn build(prims: &[(usize, EePrim)], transfers: &[crate::mobies::Trans
         .collect();
     tex.pre = pre;
     EeDraw { steps, vertices, faces, triangles, skipped, display, water: water_verts }
+}
+
+/// `Step::Draw::reach`: the pixels of a picture of `size` that the triangles of `draws` (in `vertices`) can draw, as their vertex
+/// shaders place them (`objects` `vs_screen` and `vs_flat` take the position as it is, `vs` through the view `m`), widened by a
+/// pixel and cut to `scissor`; empty when every triangle lies wholly beyond one side of the view or behind the eye. A triangle
+/// that crosses the eye's plane can reach anywhere in the scissor.
+fn reach(vertices: &[ObjVertex], draws: &[(Key, std::ops::Range<u32>)], screen: bool, flat: bool, m: &[[f32; 4]; 4], size: (u32, u32), scissor: [u32; 4]) -> [u32; 4] {
+    // Beyond a side by more than the GPU's rounding can make up.
+    const E: f64 = 1e-4;
+    let (w, h) = (size.0 as f64, size.1 as f64);
+    let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+    for (_, r) in draws {
+        for t in vertices[r.start as usize..r.end as usize].chunks_exact(3) {
+            let clip = [&t[0], &t[1], &t[2]].map(|v| {
+                let p = v.pos.map(|c| c as f64);
+                if screen {
+                    [p[0], p[1], 0.0, 1.0]
+                } else if flat {
+                    [p[0], p[1], p[2], 1.0]
+                } else {
+                    let c = |k: usize| m[0][k] as f64 * p[0] + m[1][k] as f64 * p[1] + m[2][k] as f64 * p[2] + m[3][k] as f64;
+                    [c(0), c(1), c(2), c(3)]
+                }
+            });
+            let beyond = |f: &dyn Fn(&[f64; 4]) -> f64| clip.iter().all(|c| f(c) > E * (1.0 + c[3].abs()));
+            if beyond(&|c| c[0] - c[3]) || beyond(&|c| -c[0] - c[3]) || beyond(&|c| c[1] - c[3]) || beyond(&|c| -c[1] - c[3]) || beyond(&|c| -c[3]) {
+                continue;
+            }
+            if clip.iter().any(|c| c[3] <= E) {
+                return scissor;
+            }
+            for c in clip {
+                let (x, y) = ((c[0] / c[3] + 1.0) / 2.0 * w, (1.0 - c[1] / c[3]) / 2.0 * h);
+                lo = [lo[0].min(x), lo[1].min(y)];
+                hi = [hi[0].max(x), hi[1].max(y)];
+            }
+        }
+    }
+    if lo[0] > hi[0] {
+        return [0; 4];
+    }
+    let r = [
+        ((lo[0].floor() - 1.0).max(0.0) as u32).max(scissor[0]),
+        ((lo[1].floor() - 1.0).max(0.0) as u32).max(scissor[1]),
+        ((hi[0].ceil() + 1.0).clamp(0.0, w) as u32).min(scissor[2]),
+        ((hi[1].ceil() + 1.0).clamp(0.0, h) as u32).min(scissor[3]),
+    ];
+    if r[2] <= r[0] || r[3] <= r[1] { [0; 4] } else { r }
 }
 
 const SHADER: &str = r#"

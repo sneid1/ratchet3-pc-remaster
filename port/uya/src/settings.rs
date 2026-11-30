@@ -181,8 +181,11 @@ pub const OPTIONS: &[Opt] = &[
         name: "LIGHTING",
         values: &[("vertex", "VERTEX"), ("per_pixel", "PER-PIXEL")],
         default: 0,
-        presets: Some([0, 1, 1, 1]),
-        about: "Per-pixel: the ground, buildings, rocks and characters lit at every pixel by the game's own lights. Low cost.",
+        // Not at LOW (public issue #11, a Steam Deck at LOW's options): on Florana per-pixel's frames took the frame builder about
+        // 4 % longer (the skin job run again for the mobies' normals, its outputs kept) and its pictures the GPU about 5 % (the
+        // terrain's light pass at every pixel; 26.3 against 25.0 ms at 5760 lines on the RTX 5070 Ti).
+        presets: Some([0, 0, 1, 1]),
+        about: "Per-pixel: the ground, buildings, rocks and characters lit at every pixel by the game's own lights. Some cost on weak PCs.",
     },
     Opt {
         key: "shadows",

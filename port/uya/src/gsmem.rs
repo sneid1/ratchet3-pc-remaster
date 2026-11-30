@@ -19,6 +19,8 @@ pub(crate) struct GsMemory {
     /// The transfers taken (`queue`) and not yet written, in the order the game sent them; None where a later transfer of the same
     /// place and a whole image took its place. Written by `settle`, which every reader of the words calls first.
     pending: Vec<Option<uyart::hw::GsUpload>>,
+    /// Of `pending`, the places a later transfer took (None).
+    taken: usize,
     /// The latest queued transfer of each (BITBLTBUF, TRXPOS, TRXREG), its place in `pending`.
     latest: std::collections::HashMap<(u64, u64, u64), usize>,
     /// The queued data's bytes.
@@ -207,24 +209,36 @@ fn held_texels(b: u32, len: usize) -> usize {
 
 impl GsMemory {
     pub fn new() -> GsMemory {
-        GsMemory { words: vec![0; WORDS], sent: 0, pending: Vec::new(), latest: std::collections::HashMap::new(), pending_bytes: 0, settled: Vec::new() }
+        GsMemory { words: vec![0; WORDS], sent: 0, pending: Vec::new(), taken: 0, latest: std::collections::HashMap::new(), pending_bytes: 0, settled: Vec::new() }
     }
 
     /// Takes transfers to write when something reads the memory (`settle`), in the order the game sent them. Each transfer writes
     /// its texels whatever the memory held, so a transfer whose place (BITBLTBUF, TRXPOS, TRXREG) a later one writes again with
     /// every texel of its image takes the earlier one's place: the memory read is the same, and the queue stays one frame's
-    /// worth where the game sends the same textures each field (level 9's ground), not a frame's more each frame.
+    /// worth where the game sends the same textures each field (level 9's ground), not a frame's more each frame. The places of
+    /// those taken are let go once they outnumber the transfers kept (the queue in the same order): where nothing reads the memory
+    /// (Florana), the game's ~100 transfers a field left as many empty places, 28 MB after 80 s and growing for as long as the
+    /// level ran.
     pub fn queue(&mut self, uploads: Vec<uyart::hw::GsUpload>) {
         for u in uploads {
             let key = (u.bitbltbuf, u.trxpos, u.trxreg);
             if Self::whole(&u) {
                 if let Some(old) = self.latest.get(&key).and_then(|&i| self.pending[i].take()) {
                     self.pending_bytes -= old.data.len() * 16;
+                    self.taken += 1;
                 }
             }
             self.pending_bytes += u.data.len() * 16;
             self.latest.insert(key, self.pending.len());
             self.pending.push(Some(u));
+        }
+        if self.taken > self.pending.len() / 2 + 64 {
+            self.pending.retain(Option::is_some);
+            self.taken = 0;
+            for (i, u) in self.pending.iter().enumerate() {
+                let u = u.as_ref().expect("kept above");
+                self.latest.insert((u.bitbltbuf, u.trxpos, u.trxreg), i);
+            }
         }
     }
 
@@ -244,6 +258,7 @@ impl GsMemory {
             return Ok(());
         }
         let pending: Vec<uyart::hw::GsUpload> = std::mem::take(&mut self.pending).into_iter().flatten().collect();
+        self.taken = 0;
         self.latest.clear();
         self.pending_bytes = 0;
         let same = |a: &uyart::hw::GsUpload, b: &uyart::hw::GsUpload| (a.bitbltbuf, a.trxpos, a.trxreg) == (b.bitbltbuf, b.trxpos, b.trxreg) && a.data == b.data;
@@ -268,7 +283,7 @@ impl GsMemory {
     /// A copy of the memory as the transfers taken so far leave it, to write more into (`eedraw`'s `beyond_upload`).
     pub fn snapshot(&mut self) -> Result<GsMemory, String> {
         self.settle()?;
-        Ok(GsMemory { words: self.words.clone(), sent: self.sent, pending: Vec::new(), latest: std::collections::HashMap::new(), pending_bytes: 0, settled: Vec::new() })
+        Ok(GsMemory { words: self.words.clone(), sent: self.sent, pending: Vec::new(), taken: 0, latest: std::collections::HashMap::new(), pending_bytes: 0, settled: Vec::new() })
     }
 
     /// The memory's words to `path` (the debugging switch `UYA_GSM_DUMP_AT`: a live run's GS memory for `uya native` to redraw a

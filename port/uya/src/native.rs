@@ -846,6 +846,8 @@ struct Gpu {
     keys: std::sync::Arc<Vec<(wgpu::BindGroup, bool, bool)>>,
     draws: std::sync::Arc<Vec<Draw>>,
     visibility: std::sync::Arc<Vec<(u8, u8)>>,
+    /// The terrain's bundles each frame set last recorded (`terrain_pass`), shared with the terrain's thread.
+    terrain_cache: TerrainCache,
     /// The sky the game's pointer names (`Native::render`): its address and header, from which it was made.
     sky: Option<(u32, [u8; 0x40], std::sync::Arc<crate::sky::SkyGpu>)>,
     shrubs: Option<std::sync::Arc<crate::objects::Shrubs>>,
@@ -1318,7 +1320,7 @@ impl Native {
                 println!("native: level {level}: a texture with no pack name: {e}");
             }
         }
-        self.level = Some((level, Gpu { vertices, indices, keys: std::sync::Arc::new(keys), draws: std::sync::Arc::new(s.draws), visibility: std::sync::Arc::new(s.visibility), sky: None, shrubs, ties, mobies, effects, ee_textures, sun, lit, shadows, rt, rt_views }));
+        self.level = Some((level, Gpu { vertices, indices, keys: std::sync::Arc::new(keys), draws: std::sync::Arc::new(s.draws), visibility: std::sync::Arc::new(s.visibility), terrain_cache: Default::default(), sky: None, shrubs, ties, mobies, effects, ee_textures, sun, lit, shadows, rt, rt_views }));
         Ok(())
     }
 
@@ -1626,8 +1628,8 @@ impl Native {
             // The lighting option (`lighting.rs`): the terrain lit per pixel, its pipelines and the light pass's inputs.
             let lit = crate::enhance::lighting().then(|| gpu.lit.clone());
             let (pass, fail) = if lit.is_some() { (self.lighting.pass.clone(), self.lighting.fail.clone()) } else { (self.pass.clone(), self.fail.clone()) };
-            let cover = lit.is_none().then(|| self.cover.clone());
-            let scene = TerrainScene { vertices: gpu.vertices.clone(), indices: gpu.indices.clone(), draws: gpu.draws.clone(), keys: gpu.keys.clone(), visibility: gpu.visibility.clone(), sky, pass, fail, cover, lit };
+            let cover = Some(self.cover.clone());
+            let scene = TerrainScene { vertices: gpu.vertices.clone(), indices: gpu.indices.clone(), draws: gpu.draws.clone(), keys: gpu.keys.clone(), visibility: gpu.visibility.clone(), cache: gpu.terrain_cache.clone(), sky, pass, fail, cover, lit };
             (scene, gpu.shrubs.clone(), gpu.ties.clone())
         };
         // With the world deferred to the presenter, the ties' corners laid out anew wait for it in the frame's outbox (collected here
@@ -1888,7 +1890,7 @@ impl Native {
         if let Some(vb) = &vb {
             for (_, step) in &drawn.steps {
                 match step {
-                    crate::eedraw::Step::Draw { .. } => ee_draw(d, &self.objects, self.size, tex, &mut rec, vb, step)?,
+                    crate::eedraw::Step::Draw { .. } => ee_draw(d, &self.objects, self.size, tex, &mut rec, vb, step, !self.replays && self.upscaler.is_none())?,
                     crate::eedraw::Step::Reflect(_) => return Err("native: a water reflection in a frame with no level's world".into()),
                     crate::eedraw::Step::DepthAlpha(da) => rec.outside(depth_alpha(&proj, &cam, da)?),
                     step => {
@@ -2413,12 +2415,15 @@ impl Native {
         // One EE step (the frame's EE vertices `vb`): a shadow step or a draw into the native picture within its pass; a draw into
         // another frame buffer in a pass of its own, and a draw reading its own buffer after that buffer's copy is made (the
         // picture's pass ended for either, begun again by the next draw into it).
+        // Drawn from the frame's own view only: no picture between two frames replays the commands, and no DLSS jitters it
+        // (`ee_draw`).
+        let own_view = !self.replays && self.upscaler.is_none();
         let ee_step = |rec: &mut crate::replay::Rec, vb: &wgpu::Buffer, step: &crate::eedraw::Step| -> Result<(), String> {
             use crate::eedraw::Step;
             use crate::replay::{Cmd, Enc};
             let tx = &gpu.ee_textures;
             match step {
-                Step::Draw { .. } => ee_draw(&self.device, &self.objects, self.size, tx, rec, vb, step)?,
+                Step::Draw { .. } => ee_draw(&self.device, &self.objects, self.size, tx, rec, vb, step, own_view)?,
                 Step::DepthAlpha(da) => rec.outside(depth_alpha(proj, cam, da)?),
                 Step::Reflect(r) => {
                     let (Some(p), Some(wvb), Some(bg)) = (plane, &water_vb, &water_bg) else { return Err("native: water reflected with no reflection made".into()) };
@@ -2814,10 +2819,20 @@ impl Native {
 /// An EE step's draw (`eedraw::Step::Draw`, the frame's EE vertices `vb`, with `tx`'s materials) into `rec`: into the native
 /// picture within its pass; into another frame buffer in a pass of its own; a draw reading a copy of a buffer after that copy is
 /// made (the picture's pass ended for either, begun again by the next draw into it). Any other step is not a draw.
-fn ee_draw(device: &wgpu::Device, objects: &crate::objects::Pipelines, size: (u32, u32), tx: &crate::eedraw::EeTextures, rec: &mut crate::replay::Rec, vb: &wgpu::Buffer, step: &crate::eedraw::Step) -> Result<(), String> {
+/// `own_view`: the commands are drawn from the frame's own view only (no picture between two frames replays them from another
+/// camera, and DLSS does not move it by its jitter), so a GS blend's copy need hold only the step's `reach`, and a step that can
+/// draw no pixel is left out.
+#[allow(clippy::too_many_arguments)]
+fn ee_draw(device: &wgpu::Device, objects: &crate::objects::Pipelines, size: (u32, u32), tx: &crate::eedraw::EeTextures, rec: &mut crate::replay::Rec, vb: &wgpu::Buffer, step: &crate::eedraw::Step, own_view: bool) -> Result<(), String> {
     use crate::eedraw::{Step, MAIN};
     use crate::replay::{Cmd, Enc};
-    let Step::Draw { draws, set, screen, flat, target, snap, scissor } = step else { return Err("native: an EE step that is not a draw drawn as one".into()) };
+    let Step::Draw { draws, set, screen, flat, target, snap, scissor, reach } = step else { return Err("native: an EE step that is not a draw drawn as one".into()) };
+    let reach = reach.filter(|_| own_view);
+    // No pixel to draw: neither the copy nor the draw (each of Florana's frames had 16 such GS-blend triangles, each copying the
+    // whole picture).
+    if reach.is_some_and(|r| r[2] <= r[0] || r[3] <= r[1]) {
+        return Ok(());
+    }
     let [x0, y0, x1, y1] = *scissor;
     // Only a GS blend (`Blend::Gs`) reads the copy of the buffer drawn into as its destination (`Pipelines::draw_with`).
     let gs_blend = draws.iter().any(|d| matches!(d.key.5, crate::objects::Blend::Gs(..)));
@@ -2828,7 +2843,7 @@ fn ee_draw(device: &wgpu::Device, objects: &crate::objects::Pipelines, size: (u3
         rec.outside(Cmd::Downsample(tx.main_gs.clone(), tx.main_gs_map));
     } else if let Some(b) = snap {
         if *b == MAIN {
-            rec.outside(Cmd::CopyPicture(tx.main_snap.clone(), (gs_blend && crate::dlss::unavailable().is_none()).then(|| tx.main_dst.clone())));
+            rec.outside(Cmd::CopyPicture(tx.main_snap.clone(), (gs_blend && crate::dlss::unavailable().is_none()).then(|| tx.main_dst.clone()), reach));
         } else {
             let t = &tx.targets[b];
             rec.outside(Cmd::Copy(t.tex.clone(), t.snap.clone().expect("an EE target drawn into this frame is live (`EeTextures::target`)"), t.size));
@@ -3150,12 +3165,12 @@ struct TerrainScene {
     draws: std::sync::Arc<Vec<Draw>>,
     keys: std::sync::Arc<Vec<(wgpu::BindGroup, bool, bool)>>,
     visibility: std::sync::Arc<Vec<(u8, u8)>>,
+    cache: TerrainCache,
     /// The sky the game's pointer names, or why it could not be made (`Native::render`): the terrain's layer, which fails with it.
     sky: Result<std::sync::Arc<crate::sky::SkyGpu>, String>,
     pass: wgpu::RenderPipeline,
     fail: wgpu::RenderPipeline,
-    /// The cover's pipelines (`Cover`), unless the terrain is lit per pixel (its pipelines place its vertices with another
-    /// program).
+    /// The cover's pipelines (`Cover`).
     cover: Option<Cover>,
     /// With the lighting option: vertex buffer 1 and group 2 of `pass` and `fail` (`lighting.rs`).
     lit: Option<std::sync::Arc<crate::lighting::TerrainLit>>,
@@ -3173,7 +3188,10 @@ struct TerrainScene {
 /// is marked only where such a pixel passed the Z test at its turn among the terrain's draws, as it does when they draw: there the
 /// terrain's colour stands, and later draws (blending onto it, or failing pixels, which write no depth) find what they found
 /// before. A draw's own nearer pixel at the same place makes `fs_cover_mark` miss its farther one: the sky is then drawn there,
-/// as before. Where the terrain is lit per pixel its pipelines place the vertices with another program, and there is no cover.
+/// as before. With the terrain lit per pixel the cover is the same: its pipelines place the vertices as the cover's do (`vs_lit`
+/// and `vs`, the position `@invariant`, the same buffer and view), and a pixel's alpha is its vertices' base alpha both ways (the
+/// light pass leaves the base's alpha bit: `uyafmt::terrain`'s light). Without it there, the sky shaded 2.1 to 2.3 times the
+/// picture's pixels on Florana and Marcadia at 720 lines.
 #[derive(Clone)]
 struct Cover {
     opaque: wgpu::RenderPipeline,
@@ -3255,13 +3273,33 @@ fn shrub_bundle<'a>(device: &'a wgpu::Device, pic: &'a Picture, fog: &'a wgpu::B
 /// With the cover (`Cover`, `scene.cover`) or UYA_GPU_COUNTS the sky is a bundle of its own before the terrain's (the same draws
 /// in the same order); with the cover its bundle comes first, the frame's visible terrain draws again in a pass of the depth and
 /// stencil alone (`replay::statics`).
+/// What a frame set's terrain bundles were recorded from (`terrain_pass`): the same again records the same commands.
+#[derive(PartialEq)]
+struct TerrainKey {
+    /// The visible draws (indices of the scene's), of the terrain layer.
+    visible: Vec<u32>,
+    terrain: u32,
+    /// The frame set's view (group 0), the sky and the per-pixel lighting's inputs (their addresses in memory: one object each)
+    /// and the pipelines.
+    view: wgpu::BindGroup,
+    sky: usize,
+    pass: wgpu::RenderPipeline,
+    lit: usize,
+    cover: bool,
+    raster: bool,
+    apart: bool,
+}
+
+/// Per frame set (`SETS`), the terrain's bundles it last recorded and what from (`terrain_pass`).
+type TerrainCache = std::sync::Arc<std::sync::Mutex<[Option<(TerrainKey, (Option<Static>, Option<Static>, Static, usize))>; SETS]>>;
+
 fn terrain_pass(device: &wgpu::Device, pic: &Picture, scene: &TerrainScene, terrain: u32, zones: &[u8], set: usize) -> Result<(Option<Static>, Option<Static>, Static, usize), String> {
-    use crate::replay::Enc;
     // The draws whose chunk passes the zone test, and the chunks they are of.
     let mut chunks = 0;
     let mut last_chunk = u32::MAX;
     let mut visible = Vec::new();
-    for dr in scene.draws.iter().filter(|d| d.terrain == terrain) {
+    let mut visible_at = Vec::new();
+    for (i, dr) in scene.draws.iter().enumerate().filter(|(_, d)| d.terrain == terrain) {
         let (mask, zone) = scene.visibility[dr.chunk as usize];
         let byte = zones.get(zone as usize).ok_or_else(|| format!("native: terrain chunk {} names zone {zone} of the record's 0x80", dr.chunk))?;
         if mask & byte == 0 {
@@ -3272,7 +3310,42 @@ fn terrain_pass(device: &wgpu::Device, pic: &Picture, scene: &TerrainScene, terr
             last_chunk = dr.chunk;
         }
         visible.push(dr);
+        visible_at.push(i as u32);
     }
+    // The bundles this frame set recorded last, when they were recorded from the same: re-recording the terrain's thousands of
+    // draws each frame (Florana's 2,346, every chunk in view from the level's start) was the terrain thread's 1.3 ms a frame on
+    // this PC, about 5 ms of a Steam Deck's shared cores.
+    let key = match &scene.sky {
+        Ok(sky) => Some(TerrainKey {
+            visible: visible_at,
+            terrain,
+            view: pic.view_bg.clone(),
+            sky: std::sync::Arc::as_ptr(sky) as usize,
+            pass: scene.pass.clone(),
+            lit: scene.lit.as_ref().map_or(0, |l| std::sync::Arc::as_ptr(l) as usize),
+            cover: scene.cover.is_some(),
+            raster: pic.raster.is_some(),
+            apart: crate::gpu_profile::counts_wanted(),
+        }),
+        Err(_) => None,
+    };
+    if let Some(k) = &key
+        && let Some((was, out)) = &scene.cache.lock().expect("the terrain's bundles")[set]
+        && was == k
+    {
+        return Ok(out.clone());
+    }
+    let out = terrain_record(device, pic, scene, &visible, set)?;
+    if let Some(k) = key {
+        scene.cache.lock().expect("the terrain's bundles")[set] = Some((k, (out.0.clone(), out.1.clone(), out.2.clone(), chunks)));
+    }
+    Ok((out.0, out.1, out.2, chunks))
+}
+
+/// The terrain's bundles of the draws `visible` (`terrain_pass`): its cover, its sky apart (with the cover or the GPU counts) and
+/// its colour.
+fn terrain_record(device: &wgpu::Device, pic: &Picture, scene: &TerrainScene, visible: &[&Draw], set: usize) -> Result<(Option<Static>, Option<Static>, Static), String> {
+    use crate::replay::Enc;
     // An opaque draw's pipeline runs no pixel program and reads no material: a run of them whose corners follow one another in
     // the index buffer is one draw (the triangles in the same order), its group 1 the run's first's (the layout's, unread).
     let cover = scene.cover.as_ref().map(|c| cover_bundle(device, pic, |p| {
@@ -3280,7 +3353,7 @@ fn terrain_pass(device: &wgpu::Device, pic: &Picture, scene: &TerrainScene, terr
         Enc::set_index_buffer(p, &scene.indices);
         let mut b = crate::objects::Bound::default();
         let mut run: Option<std::ops::Range<u32>> = None;
-        for dr in &visible {
+        for dr in visible {
             let (bg, _, opaque) = &scene.keys[dr.key as usize];
             if *opaque {
                 match &mut run {
@@ -3330,7 +3403,7 @@ fn terrain_pass(device: &wgpu::Device, pic: &Picture, scene: &TerrainScene, terr
         }
         Enc::set_index_buffer(p, &scene.indices);
         let mut b = crate::objects::Bound::default();
-        for dr in &visible {
+        for dr in visible {
             let (bg, fails, _) = &scene.keys[dr.key as usize];
             b.group(p, bg);
             b.pipeline(p, &scene.pass);
@@ -3342,7 +3415,7 @@ fn terrain_pass(device: &wgpu::Device, pic: &Picture, scene: &TerrainScene, terr
         }
         Ok(())
     })?;
-    Ok((cover, sky, b, chunks))
+    Ok((cover, sky, b))
 }
 
 /// The cover's bundle (`Cover`): commands recorded by `draw` with the frame's view bound, for a pass of the depth and stencil alone.

@@ -59,16 +59,48 @@ impl Kernel {
         self.table[i] + (self.table[i + 1] - self.table[i]) * t
     }
 
+    /// The samples `read` reads at `pos` and `step`: the first and the last.
+    #[inline]
+    pub fn window(pos: f64, step: f64) -> (i64, i64) {
+        let radius = (HALF as f64 * step.clamp(1.0, MAX_STRETCH)).ceil() as i64;
+        let c = pos.floor() as i64;
+        (c - radius + 1, c + radius)
+    }
+
     /// The signal `s` (sample `i`, any integer: the caller answers past its ends) read at the fractional position `pos`, moving on
     /// `step` source samples an output sample: the weights normalised to sum to 1, so a constant stays exact.
     #[inline]
     pub fn read(&self, s: impl Fn(i64) -> f32, pos: f64, step: f64) -> f32 {
         let stretch = step.clamp(1.0, MAX_STRETCH);
         let fc = 1.0 / stretch;
-        let radius = (HALF as f64 * stretch).ceil() as i64;
-        let c = pos.floor() as i64;
+        let (first, last) = Kernel::window(pos, step);
+        // Unstretched, with the window between pos / 2 and 2 pos (pos at least twice the radius): each tap's distance i - pos is
+        // exact (Sterbenz), and so is its place in the table, |i - pos| x RES: the taps at or left of pos = c + f (c whole) are at
+        // RES (c - i) + RES f, those right of it at RES (i - c) - RES f. Every tap on one side has the same fraction between two
+        // entries, the same f64 the general loop works out for it: worked out once a side, the weights are the general loop's to the
+        // bit, and summed in its order.
+        if stretch == 1.0 && pos >= 2.0 * HALF as f64 {
+            let c = pos.floor();
+            let b = (pos - c) * RES as f64;
+            let (lo, hi) = (b.floor(), b.ceil());
+            let (t_left, t_right) = ((b - lo) as f32, (hi - b) as f32);
+            let (lo, hi, c) = (lo as usize, hi as usize, c as i64);
+            let weight = |k: usize, t: f32| if k >= HALF * RES { 0.0 } else { self.table[k] + (self.table[k + 1] - self.table[k]) * t };
+            let (mut acc, mut wsum) = (0f32, 0f32);
+            for i in first..=c {
+                let w = weight(RES * (c - i) as usize + lo, t_left);
+                acc += s(i) * w;
+                wsum += w;
+            }
+            for i in c + 1..=last {
+                let w = weight(RES * (i - c) as usize - hi, t_right);
+                acc += s(i) * w;
+                wsum += w;
+            }
+            return if wsum != 0.0 { acc / wsum } else { 0.0 };
+        }
         let (mut acc, mut wsum) = (0f32, 0f32);
-        for i in c - radius + 1..=c + radius {
+        for i in first..=last {
             let w = self.at((i as f64 - pos) * fc);
             acc += s(i) * w;
             wsum += w;

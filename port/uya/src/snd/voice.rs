@@ -51,12 +51,15 @@ impl Pcm {
     }
 }
 
-/// A clip's frames in segments of `SEG` frames, with the filter history (the two samples before it) at each segment's start,
-/// found once when the clip is made: a voice decodes the segment it reads, whatever order it reads them in (the window of the
-/// resampler, the loop's wrap), and every sample is the one the clip's decode in a row gave.
+/// A clip's frames in segments of `SEG` frames, with the filter history (the two samples before it) at each segment's start: a
+/// voice decodes the segment it reads, whatever order it reads them in (the window of the resampler, the loop's wrap), and every
+/// sample is the one the clip's decode in a row gave. The histories are found as the reads reach them (`segment`): a segment
+/// decoded gives the next one's, and a read past the ones found decodes the frames between for theirs alone. Found whole when
+/// the clip was made, they decoded each stream clip twice, the first time on the game thread (the sound calls start a stream):
+/// 4 % of its time on Florana, where the music streams.
 struct Adpcm {
     frames: Vec<u8>,
-    hist: Vec<(i32, i32)>,
+    hist: std::sync::Mutex<Vec<(i32, i32)>>,
     /// The samples the clip counts (the stream engine's length) and how many of them the frames give: the rest are silent.
     len: usize,
     decoded: usize,
@@ -68,18 +71,9 @@ const CACHE: usize = 8;
 
 impl Adpcm {
     fn new(frames: Vec<u8>, len: usize) -> Adpcm {
-        let mut hist = Vec::with_capacity(frames.len() / 16 / SEG + 1);
-        let (mut a, mut b) = (0i32, 0i32);
-        let mut scratch = Vec::with_capacity(28);
-        for (i, f) in frames.chunks_exact(16).enumerate() {
-            if i % SEG == 0 {
-                hist.push((a, b));
-            }
-            scratch.clear();
-            frame(f, &mut a, &mut b, &mut scratch);
-        }
         let decoded = (frames.len() / 16 * 28).min(len);
-        Adpcm { frames, hist, len, decoded }
+        // The first segment starts from silence.
+        Adpcm { frames, hist: std::sync::Mutex::new(vec![(0, 0)]), len, decoded }
     }
 
     fn at(&self, c: &mut Cache, j: usize) -> i16 {
@@ -106,10 +100,28 @@ impl Adpcm {
     }
 
     fn segment(&self, k: usize) -> Vec<i16> {
-        let (mut a, mut b) = self.hist[k];
+        let start = {
+            let mut hist = self.hist.lock().expect("a clip's segment histories");
+            let mut scratch = Vec::with_capacity(28);
+            while hist.len() <= k {
+                let (mut a, mut b) = *hist.last().expect("the first segment's");
+                for f in self.frames[(hist.len() - 1) * SEG * 16..].chunks_exact(16).take(SEG) {
+                    scratch.clear();
+                    frame(f, &mut a, &mut b, &mut scratch);
+                }
+                hist.push((a, b));
+            }
+            hist[k]
+        };
+        let (mut a, mut b) = start;
         let mut s = Vec::with_capacity(SEG_SAMPLES);
         for f in self.frames[k * SEG * 16..].chunks_exact(16).take(SEG) {
             frame(f, &mut a, &mut b, &mut s);
+        }
+        // The next segment's history, as decoding this one leaves it.
+        let mut hist = self.hist.lock().expect("a clip's segment histories");
+        if hist.len() == k + 1 && (k + 1) * SEG * 16 < self.frames.len() {
+            hist.push((a, b));
         }
         s
     }
@@ -441,7 +453,16 @@ impl Voice {
                 pcm.at(cache, j as usize) as f32 / 32768.0
             };
             let v = if o.hq {
-                super::sinc::kernel().read(at, self.pos, step)
+                // A decoded sample with the whole window inside it (nearly every read): its samples read straight from the slice,
+                // the same values `at` gives there, through the same weights and sums.
+                let (k, (first, last)) = (super::sinc::kernel(), super::sinc::Kernel::window(self.pos, step));
+                match &pcm.src {
+                    Source::Decoded(s) if first >= 0 && last < s.len() as i64 => {
+                        let w = &s[first as usize..=last as usize];
+                        k.read(|i| w[(i - first) as usize] as f32 / 32768.0, self.pos, step)
+                    }
+                    _ => k.read(at, self.pos, step),
+                }
             } else {
                 let i = self.pos.floor() as i64;
                 let t = (self.pos - i as f64) as f32;

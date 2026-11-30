@@ -434,12 +434,14 @@ fn captured_skin(mesh: &uyafmt::moby::Mesh, output: &uyart::hw::SkinOutput, stag
 /// frames, a list buffer met again).
 const SKIN_KEPT: usize = 3;
 
-/// How many skin passes an address's outputs stay after the last one written there (`Mobies::skinned`; about 10 s of play). The
-/// game puts each field's outputs in its list buffers wherever they fall, so the addresses move from field to field, and kept
+/// How many skin passes an address's outputs stay after the last one written there (`Mobies::skinned`; about a second of play).
+/// The game puts each field's outputs in its list buffers wherever they fall, so the addresses move from field to field, and kept
 /// until the same address came again, the outputs held 369 MB a minute into Veldin and 530 MB after three (the heap census,
 /// 487,105 and 702,337 blocks), growing on as long as the level ran. The oldest a frame draws is a few fields' (a scene's cut:
-/// more than five), and a paused game runs no passes, so nothing ages while it stands.
-const SKIN_AGE: u64 = 600;
+/// more than five), and a paused game runs no passes, so nothing ages while it stands. Kept 600 passes (10 s), they held 300 MB
+/// on Florana (399,000 blocks, 40 s after it loads, the camera turning), the most of a Steam Deck's memory rise over v0.2.8 with
+/// the per-pixel lighting on (public issue #11: 1.0 to 1.7 GB against 0.6 to 0.9).
+const SKIN_AGE: u64 = 60;
 
 /// How many fields' skin job transfers a frame's jobs carry (`rtgame`, `Mobies::skin_pass`): the renderer skins each field's once,
 /// those of fields it drew no frame of too (a field's job skins the frame the next field sends, a later one when the game misses
@@ -1779,10 +1781,10 @@ pub(crate) struct Mobies {
     /// clears it), packet B decoded by its RAM address with the bytes it was decoded from, and each mesh's output by its
     /// positions' address.
     skin_state: uyafmt::moby::SkinState,
-    packet_bs: HashMap<u32, (Vec<u8>, uyafmt::moby::Mesh, Vec<usize>)>,
+    packet_bs: crate::objects::FastMap<u32, (Vec<u8>, uyafmt::moby::Mesh, Vec<usize>)>,
     /// Each address's outputs with the skin pass that last wrote there (`skin_passes`): an address not written for `SKIN_AGE`
     /// passes is let go (`skin_pass`).
-    skinned: HashMap<u32, (u64, Vec<std::sync::Arc<SkinOut>>)>,
+    skinned: crate::objects::FastMap<u32, (u64, Vec<std::sync::Arc<SkinOut>>)>,
     /// The fields' skin passes run so far (`skin_field`): the age of `skinned`'s addresses.
     skin_passes: u64,
     /// The last field whose transfers `skinned` holds the outputs of.
@@ -1790,7 +1792,7 @@ pub(crate) struct Mobies {
     /// The outputs of the frame before by packet B, with the inputs they were made from (the joint matrices the packet names, the
     /// light section, the second group's rows and alpha): a mesh skinned from the same inputs again (a moby that stands still)
     /// takes its output again. The run's check (`moby_lit`: the output is what the run uploaded) holds for these as for the rest.
-    skin_kept: HashMap<u32, Vec<(Vec<u8>, std::sync::Arc<SkinOut>)>>,
+    skin_kept: crate::objects::FastMap<u32, Vec<(Vec<u8>, std::sync::Arc<SkinOut>)>>,
     /// The buffers a run of `frame` fills (its per-pixel lighting, each vertex's screen point and its vertex as drawn), kept from
     /// run to run and frame to frame so that none is allocated and regrown again for each run.
     prepared: Vec<PreparedRun>,
@@ -2150,7 +2152,7 @@ impl Mobies {
                 }
             }
         }
-        Ok(Mobies { iso: iso.to_string(), specials, armors: HashMap::new(), level, scenes: HashMap::new(), bodies: HashMap::new(), gadgets: HashMap::new(), wad_pairs: HashMap::new(), classes, records: records.iter().map(|r| r.textures).collect(), modes: records.iter().map(|r| r.mode).collect(), by_packet, materials: HashMap::from([((0, 0), base)]), last: None, skin_state: uyafmt::moby::SkinState::new(), packet_bs: HashMap::new(), skinned: HashMap::new(), skin_passes: 0, skin_done: None, skin_kept: HashMap::new(), prepared: Vec::new(), work: Vec::new() })
+        Ok(Mobies { iso: iso.to_string(), specials, armors: HashMap::new(), level, scenes: HashMap::new(), bodies: HashMap::new(), gadgets: HashMap::new(), wad_pairs: HashMap::new(), classes, records: records.iter().map(|r| r.textures).collect(), modes: records.iter().map(|r| r.mode).collect(), by_packet, materials: HashMap::from([((0, 0), base)]), last: None, skin_state: uyafmt::moby::SkinState::new(), packet_bs: Default::default(), skinned: Default::default(), skin_passes: 0, skin_done: None, skin_kept: Default::default(), prepared: Vec::new(), work: Vec::new() })
     }
 
     /// Armor WAD entry `entry`'s meshes and textures, decoded from the disc the first time a frame needs them.
@@ -2320,7 +2322,7 @@ impl Mobies {
     fn skin_pass(&mut self, ram: &[u8], skin: &[(u64, std::sync::Arc<uyart::hw::SkinJoints>)]) -> Vec<String> {
         // A field before the last one done: another run's (`uya native` of another dump).
         if skin.last().is_some_and(|(f, _)| self.skin_done.is_some_and(|d| *f < d)) {
-            (self.skin_done, self.skinned) = (None, HashMap::new());
+            (self.skin_done, self.skinned) = (None, Default::default());
         }
         let mut errors = Vec::new();
         for (f, sj) in skin {

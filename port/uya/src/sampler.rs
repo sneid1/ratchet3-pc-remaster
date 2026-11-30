@@ -186,6 +186,11 @@ fn source_line(process: HANDLE, a: u64) -> Option<String> {
 /// How long the busy watch keeps its readings: longer than a level's load (4 to 7 s), whose field is the longest the loop waits.
 const BUSY_KEPT: Duration = Duration::from_secs(12);
 
+/// How often the busy watch lists the process's threads again (`threads`: a snapshot of every thread on the PC, 40 ms of a core on
+/// this PC each time, and under Proton a wineserver call): every `BUSY_LIST`, and at the reading after a slow field is asked for.
+/// Once a second it took 4 % of a core, the frame builder's whole share on a Steam Deck.
+const BUSY_LIST: Duration = Duration::from_secs(10);
+
 /// The busy watch's requests (`busy`): a slow field's number, start and end.
 static BUSY: OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<(u64, Instant, Instant)>>> = OnceLock::new();
 
@@ -195,7 +200,7 @@ unsafe extern "system" {
 }
 
 /// The busy watch: every 50 ms the cycles each of the process's threads has run (QueryThreadCycleTime, which counts at the
-/// time stamp counter's rate), the last `BUSY_KEPT` of readings kept. For a field the game's loop found slow (`busy`), once
+/// time stamp counter's rate), the last `BUSY_KEPT` of readings kept, the threads listed again every `BUSY_LIST`. For a field the game's loop found slow (`busy`), once
 /// a reading after it is in: the threads that ran between the readings around it, the busiest first, with their names. A
 /// stall then says whether the game's own threads ran through it (their code ran long) or did not (they waited), and which
 /// of the other threads ran meanwhile.
@@ -213,7 +218,9 @@ pub fn busy_watch() {
             let mut asked: Vec<(u64, Instant, Instant)> = Vec::new();
             let mut listed: Option<Instant> = None;
             loop {
-                if listed.is_none_or(|l| l.elapsed() >= Duration::from_secs(1)) {
+                // A field asked for since the last reading: the threads listed now, so those begun around it are read too.
+                let fresh = !asked.is_empty() && listed.is_some_and(|l| asked.iter().any(|a| a.1 >= l));
+                if fresh || listed.is_none_or(|l| l.elapsed() >= BUSY_LIST) {
                     threads(&mut known);
                     listed = Some(Instant::now());
                 }
@@ -266,8 +273,8 @@ fn busy_line(f: u64, a: &(Instant, u64, Vec<(u32, u64)>), b: &(Instant, u64, Vec
         .2
         .iter()
         .map(|&(id, c)| {
-            // A thread not yet listed at reading `a` (the list is made again once a second) is counted from its start, at most
-            // a second before `a`.
+            // A thread not yet listed at reading `a` (the list is made again every `BUSY_LIST`, and at the reading after a slow
+            // field is asked for) is counted from its start.
             let c0 = a.2.iter().find(|x| x.0 == id).map_or(0, |x| x.1);
             let name = known.iter().find(|t| t.id == id).map_or("?", |t| t.name.as_str());
             ((c - c0) as f64 / per_ms, name)
@@ -388,9 +395,11 @@ fn report(known: &[Thread], samples: &[(u32, Vec<u64>)], rounds: u64, secs: f64)
         let (mut own, mut all): (HashMap<String, u64>, HashMap<String, u64>) = (HashMap::new(), HashMap::new());
         // Each sample charged to the innermost of the port's own functions on its stack (the allocator, memcpy, wgpu and the
         // driver below it counted with the function that called them).
+        // The global allocator's shims (`heaplog::Tracker`, `__rust_alloc` and the like) are the allocator's, not a caller.
+        let shim = |n: &str| n.starts_with("uya::heaplog::") || n.contains("::__rust_");
         let mut ours: HashMap<String, u64> = HashMap::new();
         for frames in &mine {
-            if let Some(f) = frames.iter().map(|&a| name(a)).find(|n| n.starts_with("uya::") || n.starts_with("uyart::") || n.starts_with("uyafmt::") || n.starts_with("tr_")) {
+            if let Some(f) = frames.iter().map(|&a| name(a)).find(|n| (n.starts_with("uya::") || n.starts_with("uyart::") || n.starts_with("uyafmt::") || n.starts_with("tr_")) && !shim(n)) {
                 *ours.entry(f).or_default() += 1;
             }
         }
@@ -399,7 +408,7 @@ fn report(known: &[Thread], samples: &[(u32, Vec<u64>)], rounds: u64, secs: f64)
         // The same by source line (the port's crates keep line tables).
         let mut lines: HashMap<String, u64> = HashMap::new();
         for frames in &mine {
-            if let Some(&a) = frames.iter().find(|&&a| { let n = name(a); n.starts_with("uya::") || n.starts_with("uyart::") || n.starts_with("uyafmt::") }) {
+            if let Some(&a) = frames.iter().find(|&&a| { let n = name(a); (n.starts_with("uya::") || n.starts_with("uyart::") || n.starts_with("uyafmt::")) && !shim(&n) }) {
                 let at = source_line(process, a).unwrap_or_else(|| format!("{a:#x}"));
                 *lines.entry(at).or_default() += 1;
             }

@@ -21,7 +21,11 @@
 //!   and the sun's colour. The beams add to the picture; the frame's
 //!   alpha byte (which the glow reads) is kept. A sun behind the eye gives none.
 //!
-//! Low marches 32 points a pixel, High 64, both at half the picture's size (the beams are soft: the apply pass samples them bilinearly). It is a command of the frame's
+//! High marches 64 points a pixel at half the picture's size, Low 32 at a quarter (the beams are soft: the apply pass samples them
+//! bilinearly; at half size Low was a sixth of a Steam Deck's picture, public issue #11), through the picture's sky mask (`fs_sky`: a
+//! byte a pixel, 1 where the depth buffer holds the far plane; at Low a byte a 2 x 2 block, its first pixel's), made from the depth
+//! first: the march's 32 or 64 reads a pixel go where the cache holds them (a weak GPU's small cache did not hold the picture's
+//! depth). It is a command of the frame's
 //! recorded list (`replay::Cmd::Shafts`), so a picture drawn between two frames has its own beams from its own camera.
 
 const SHADER: &str = r#"
@@ -32,6 +36,7 @@ struct U { sun: vec4<f32>, dir: vec4<f32>, f: vec4<f32>, r: vec4<f32>, u: vec4<f
 @group(0) @binding(2) var depth: texture_depth_2d;
 @group(0) @binding(3) var beams: texture_2d<f32>;
 @group(0) @binding(4) var smp: sampler;
+@group(0) @binding(5) var sky_mask: texture_2d<f32>;
 
 @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
@@ -40,6 +45,19 @@ struct U { sun: vec4<f32>, dir: vec4<f32>, f: vec4<f32>, r: vec4<f32>, u: vec4<f
 
 fn texel(uv: vec2<f32>) -> vec2<i32> {
     let n = vec2<i32>(textureDimensions(depth));
+    return clamp(vec2<i32>(uv * vec2<f32>(n)), vec2<i32>(0), n - vec2<i32>(1));
+}
+
+// The sky mask, at the depth's size over `u.sun.z` (1 at High, 2 at Low): 1 where the depth buffer holds the far plane (the sky
+// writes no depth), at each texel's first pixel.
+@fragment fn fs_sky(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
+    let n = vec2<i32>(textureDimensions(depth)) - vec2<i32>(1);
+    return vec4<f32>(select(0.0, 1.0, textureLoad(depth, min(vec2<i32>(at.xy) * i32(u.sun.z), n), 0) <= 0.0));
+}
+
+// The mask's texel at `uv`, as `texel` picks the depth's.
+fn sky_texel(uv: vec2<f32>) -> vec2<i32> {
+    let n = vec2<i32>(textureDimensions(sky_mask));
     return clamp(vec2<i32>(uv * vec2<f32>(n)), vec2<i32>(0), n - vec2<i32>(1));
 }
 
@@ -64,7 +82,7 @@ fn view_z(d: f32) -> f32 {
     var w = 1.0;
     for (var k = 0u; k < n; k = k + 1u) {
         let q = uv + delta * (end * (f32(k) + noise) / f32(n));
-        if (textureLoad(depth, texel(q), 0) <= 0.0) {
+        if (textureLoad(sky_mask, sky_texel(q), 0).r > 0.5) {
             sky = sky + w;
         }
         total = total + w;
@@ -126,15 +144,19 @@ impl Sun {
 }
 
 pub(crate) struct Shafts {
+    sky: wgpu::RenderPipeline,
     beams: wgpu::RenderPipeline,
     apply: wgpu::RenderPipeline,
-    /// The beams' pass reads the picture's depth; the apply pass the depth and the beams.
+    /// The sky mask's pass reads the picture's depth; the beams' pass the mask; the apply pass the depth and the beams.
+    sky_layout: wgpu::BindGroupLayout,
     beams_layout: wgpu::BindGroupLayout,
     apply_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     /// The beams' picture, kept from frame to frame (the frame's own thread and the presenter's pictures between frames draw it
     /// in turn, each within one submission).
     target: std::sync::Mutex<Option<((u32, u32), wgpu::Texture)>>,
+    /// The sky mask, kept as the beams' picture is.
+    mask: std::sync::Mutex<Option<((u32, u32), wgpu::Texture)>>,
 }
 
 impl Shafts {
@@ -152,7 +174,8 @@ impl Shafts {
             ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
             count: None,
         };
-        let beams_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("light shafts' beams"), entries: &[uniform, tex(2, wgpu::TextureSampleType::Depth)] });
+        let sky_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("light shafts' sky mask"), entries: &[uniform, tex(2, wgpu::TextureSampleType::Depth)] });
+        let beams_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("light shafts' beams"), entries: &[uniform, tex(5, wgpu::TextureSampleType::Float { filterable: false })] });
         let apply_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("light shafts, applied"),
             entries: &[
@@ -162,13 +185,13 @@ impl Shafts {
                 wgpu::BindGroupLayoutEntry { binding: 4, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
             ],
         });
-        let pipeline = |layout: &wgpu::BindGroupLayout, entry: &str, blend: Option<wgpu::BlendState>, write_mask: wgpu::ColorWrites| {
+        let pipeline = |layout: &wgpu::BindGroupLayout, entry: &str, format: wgpu::TextureFormat, blend: Option<wgpu::BlendState>, write_mask: wgpu::ColorWrites| {
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(entry), bind_group_layouts: &[Some(layout)], immediate_size: 0 });
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(entry),
                 layout: Some(&pl),
                 vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
-                fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some(entry), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend, write_mask })] }),
+                fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some(entry), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask })] }),
                 primitive: Default::default(),
                 depth_stencil: None,
                 multisample: Default::default(),
@@ -179,7 +202,18 @@ impl Shafts {
         // The beams added to the picture's colour; its alpha kept.
         let add = wgpu::BlendState { color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add }, alpha: wgpu::BlendComponent::REPLACE };
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("light shafts"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
-        Shafts { beams: pipeline(&beams_layout, "fs_beams", None, wgpu::ColorWrites::ALL), apply: pipeline(&apply_layout, "fs_apply", Some(add), wgpu::ColorWrites::COLOR), beams_layout, apply_layout, sampler, target: std::sync::Mutex::new(None) }
+        let rgba = wgpu::TextureFormat::Rgba8Unorm;
+        Shafts {
+            sky: pipeline(&sky_layout, "fs_sky", wgpu::TextureFormat::R8Unorm, None, wgpu::ColorWrites::ALL),
+            beams: pipeline(&beams_layout, "fs_beams", rgba, None, wgpu::ColorWrites::ALL),
+            apply: pipeline(&apply_layout, "fs_apply", rgba, Some(add), wgpu::ColorWrites::COLOR),
+            sky_layout,
+            beams_layout,
+            apply_layout,
+            sampler,
+            target: std::sync::Mutex::new(None),
+            mask: std::sync::Mutex::new(None),
+        }
     }
 
     /// Adds the beams of `sun` to `picture` (the native picture, `size` pixels; its depth `depth`) at level `q` (1 low, 2 high), seen
@@ -197,9 +231,10 @@ impl Shafts {
             return;
         }
         let ndc = [dot(s, r) / ahead / cam.tan[0], dot(s, up) / ahead / cam.tan[1]];
-        let (beams_size, samples, decay) = match q {
-            2 => (((size.0 + 1) / 2, (size.1 + 1) / 2), 64.0, 0.97),
-            _ => (((size.0 + 1) / 2, (size.1 + 1) / 2), 32.0, 0.94),
+        // The beams' size, the samples a pixel, the decay a sample and the sky mask's pixels across a texel.
+        let (beams_size, samples, decay, mask_scale) = match q {
+            2 => ((size.0.div_ceil(2), size.1.div_ceil(2)), 64.0, 0.97, 1),
+            _ => ((size.0.div_ceil(4), size.1.div_ceil(4)), 32.0, 0.94, 2),
         };
         let mut target = self.target.lock().expect("the light shafts' target");
         if target.as_ref().is_none_or(|t| t.0 != beams_size) {
@@ -217,9 +252,26 @@ impl Shafts {
         }
         let beams = target.as_ref().expect("made above").1.clone();
         drop(target);
+        let mask_size = (depth.width().div_ceil(mask_scale), depth.height().div_ceil(mask_scale));
+        let mut mask = self.mask.lock().expect("the light shafts' sky mask");
+        if mask.as_ref().is_none_or(|m| m.0 != mask_size) {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("light shafts' sky mask"),
+                size: wgpu::Extent3d { width: mask_size.0, height: mask_size.1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            *mask = Some((mask_size, tex));
+        }
+        let mv = mask.as_ref().expect("made above").1.create_view(&Default::default());
+        drop(mask);
         let v4 = |a: [f32; 3], w: f32| [a[0], a[1], a[2], w];
         let u = ShaftU {
-            sun: [(ndc[0] + 1.0) / 2.0, (1.0 - ndc[1]) / 2.0, 0.0, 0.0],
+            sun: [(ndc[0] + 1.0) / 2.0, (1.0 - ndc[1]) / 2.0, mask_scale as f32, 0.0],
             dir: v4(s, 0.0),
             f: v4(f, 0.0),
             r: v4(r, 0.0),
@@ -231,12 +283,17 @@ impl Shafts {
         };
         let ub = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("light shafts"), contents: bytemuck::bytes_of(&u), usage: wgpu::BufferUsages::UNIFORM });
         let (pv, dv, bv) = (picture.create_view(&Default::default()), depth.create_view(&wgpu::TextureViewDescriptor { aspect: wgpu::TextureAspect::DepthOnly, ..Default::default() }), beams.create_view(&Default::default()));
+        let sky_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("light shafts' sky mask"),
+            layout: &self.sky_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() }, wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&dv) }],
+        });
         let beams_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("light shafts' beams"),
             layout: &self.beams_layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&dv) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&mv) },
             ],
         });
         let apply_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -249,11 +306,12 @@ impl Shafts {
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.sampler) },
             ],
         });
-        // The beams first (reading the depth), then onto the picture (reading the beams).
-        for (view, pipe, bg) in [(&bv, &self.beams, &beams_bg), (&pv, &self.apply, &apply_bg)] {
+        // The sky mask first (reading the depth; every texel written, so cleared rather than loaded), the beams (reading the mask),
+        // then onto the picture (reading the beams).
+        for (view, pipe, bg, load) in [(&mv, &self.sky, &sky_bg, wgpu::LoadOp::Clear(wgpu::Color::BLACK)), (&bv, &self.beams, &beams_bg, wgpu::LoadOp::Load), (&pv, &self.apply, &apply_bg, wgpu::LoadOp::Load)] {
             let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("light shafts"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })],
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load, store: wgpu::StoreOp::Store } })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
