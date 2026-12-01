@@ -921,6 +921,10 @@ pub struct Native {
     said: std::collections::HashSet<String>,
     /// UYA_GPU_PASSES in uya native: the passes' times of each redraw (gpu_profile), printed as the redraw ends.
     gpu_passes: Option<crate::gpu_profile::Profiler>,
+    /// The main frame a trip's frame left (`render_frame`): its native picture, which the next frame's first job copies into the
+    /// display buffer. None when the last frame drawn onto the main frame was not a trip's (its picture went into the display
+    /// buffer as it was drawn) or the picture's size changed since (`reshape`).
+    held_main: Option<wgpu::Texture>,
 }
 
 /// A scene on the GPU: its buffers, per GS register setting its bind group and whether its texture has texels below AREF, and
@@ -1194,7 +1198,7 @@ impl Native {
         println!("native: ray tracing: {}", if rays { "hardware ray queries (EXPERIMENTAL_RAY_QUERY)" } else { "none on this GPU" });
         println!("native: pipelines made in {:.0} ms", made.elapsed().as_secs_f64() * 1000.0);
         let lighting = std::sync::Arc::new(crate::lighting::Lighting::new(&device, &terrain, &view_layout, &mat_layout, blend, DEPTH));
-        Ok(Native { no_view: false, drew_world: false, world_gap: 0, world_last: String::new(), world_since: None, gsm: crate::gsmem::GsMemory::new(), broken: None, instance, adapter, quiet: false, prompts: None, device, queue, pass, fail, cover, objects, shadow_pipes, view_layout, mat_layout, size: (width, height), k: 1.0, iso: iso.to_string(), globals, pool: std::sync::Arc::new(Pool::new(POOL_THREADS)?), fx_micro, boot, level: None, reload_level: false, walker: Some(walker), ao, lighting, sky_pipes, reflections, shafts, light_shadows, rt, ee_spare: Vec::new(), moby_spare: Vec::new(), moby_prev_spare: Vec::new(), moby_lit_spare: Vec::new(), fx_spare: Vec::new(), fx_prev_spare: Vec::new(), fx_lit_spare: Vec::new(), fx_draw_spare: Vec::new(), light_spare: Vec::new(), moby_draw_spare: Vec::new(), run_spare: Vec::new(), rec_spare: Vec::new(), rec_cap: 0, shrub_spare: (Vec::new(), Vec::new()), sets: (0..SETS).map(|_| FrameSet::default()).collect(), ee_vert_spare: Vec::new(), water_spare: Vec::new(), replays: false, defer_world: false, outbox: Outbox::default(), raster: None, dlss_skipped: false, replay: None, set_held: None, depth: None, last_stale: None, last_world: None, dlss_offered: dlss_support.super_resolution_supported, dlss_sdk: None, dlss_pipes, upscaler: None, screen_tex: None, said: Default::default(), gpu_passes: crate::gpu_profile::Profiler::new("frames") })
+        Ok(Native { no_view: false, drew_world: false, world_gap: 0, world_last: String::new(), world_since: None, gsm: crate::gsmem::GsMemory::new(), broken: None, instance, adapter, quiet: false, prompts: None, device, queue, pass, fail, cover, objects, shadow_pipes, view_layout, mat_layout, size: (width, height), k: 1.0, iso: iso.to_string(), globals, pool: std::sync::Arc::new(Pool::new(POOL_THREADS)?), fx_micro, boot, level: None, reload_level: false, walker: Some(walker), ao, lighting, sky_pipes, reflections, shafts, light_shadows, rt, ee_spare: Vec::new(), moby_spare: Vec::new(), moby_prev_spare: Vec::new(), moby_lit_spare: Vec::new(), fx_spare: Vec::new(), fx_prev_spare: Vec::new(), fx_lit_spare: Vec::new(), fx_draw_spare: Vec::new(), light_spare: Vec::new(), moby_draw_spare: Vec::new(), run_spare: Vec::new(), rec_spare: Vec::new(), rec_cap: 0, shrub_spare: (Vec::new(), Vec::new()), sets: (0..SETS).map(|_| FrameSet::default()).collect(), ee_vert_spare: Vec::new(), water_spare: Vec::new(), replays: false, defer_world: false, outbox: Outbox::default(), raster: None, dlss_skipped: false, replay: None, set_held: None, depth: None, last_stale: None, last_world: None, dlss_offered: dlss_support.super_resolution_supported, dlss_sdk: None, dlss_pipes, upscaler: None, screen_tex: None, said: Default::default(), gpu_passes: crate::gpu_profile::Profiler::new("frames"), held_main: None })
     }
 
     /// Level `level`'s scene on the GPU: its vertices and indices, each terrain texture with its mip levels, and per GS register
@@ -1472,6 +1476,9 @@ impl Native {
         self.outbox.commands.push(enc.finish());
         self.size = size;
         self.last_world = None;
+        // The main frame a trip's frame left is of the old size: the next trip frame finds no frame before it to copy and shows the
+        // display buffer as it is (`render_frame`), which `EeTextures::resize` brought to the new size.
+        self.held_main = None;
     }
 
     /// DLSS at the option's mode for the picture's size (`dlss.rs`): made when the option is turned on or the size changes,
@@ -2703,6 +2710,29 @@ impl Native {
                 extent,
             );
         }
+        // A trip's frame (moby runs on the stars, no terrain, ties or shrubs: the level's code drawing the ship's flight
+        // between planets while the next level loads) shows what the PS2 shows: the display buffer, which the frame's first job
+        // fills with the frame drawn before (16 sprites of the main frame, TBP 0x1E80, into FBP 0; `eedraw::build` leaves them
+        // out). The TV is a frame behind the frame being drawn. Veldin to Florana in the emulated game: the frames of fields
+        // 2802 and 2808 begin with that copy, and so does the trip's last frame (built after field 2808, in RAM at 2814 in
+        // packet buffer 0x51E000: 16 moby runs, the frames before it 38). Nothing copies that last frame: the fields after it
+        // send nothing (2814 to 2862) and the next level's fade draws 16 sprites straight into FBP 0 (field 2868's jobs), so
+        // the TV holds the frame before it, the planet and its name (the game's own pictures of fields 2814 to 2862), until the
+        // fade ends. The port's last trip frame before each level's load has 16 moby runs too (the player's play.log of 1
+        // December 2026, trips 12 to 5 and 5 to 7), and shown as drawn, it stayed up through the port's hold, the level's load
+        // and the fade (the player: "the planet you're going to in the last load screen panel where the name comes up, the
+        // planet disappears once your ship animation reaches it and the load screen stay up for a few more seconds"). Shown a
+        // frame late, the planet stays (the player, the same day, trips 7 to 5 and 5 to 8: "fixed"). The port's last trip frame
+        // there had the planet's two triangles, at the same place and from the same texels as the frames before, in 6 EE steps
+        // to their 7; why its picture lacked the planet is not known (the PS2 never shows it). A frame after one not a trip's
+        // finds that frame's picture in the display buffer already (it went there as it was drawn).
+        let trip = on_main && has_runs && !self.no_view && !statics_ran;
+        let flip = if trip { self.held_main.take() } else { None };
+        if let Some(held) = &flip {
+            let t = &gpu.ee_textures.targets[&crate::eedraw::DISPLAY];
+            enc.copy_texture_to_texture(held.as_image_copy(), t.tex.as_image_copy(), extent);
+            self.shadow_pipes.downsample(d, &mut enc, &t.tex, &gpu.ee_textures.display_gs, crate::eedraw::display_gs_map(t.size));
+        }
         // The frame's place after the world frame before (a picture between the two, DLSS's history): a cut when it begins a shot
         // (another level or shot than the world frame before, or none before), the frame before's camera when a picture between
         // the two can be drawn (`replay::same_shot`, at most `replay::MAX_GAP` fields before: the fields between were not handed
@@ -2723,7 +2753,17 @@ impl Native {
         if !deferred {
         crate::replay::play(&rec.cmds, &mut enc, &target, &crate::replay::Ctx { device: d, view_bg: &view_bg, shadows: &self.shadow_pipes, ao: &self.ao, light_shadows: &self.light_shadows, reflections: &self.reflections, shafts: &self.shafts, cam, fog, fresh: true, profile: passes.as_ref(), upscale: upscaler.as_deref().zip(shot.as_ref()) }, &mut before_dlss)?;
         }
-        let shown = if on_main {
+        let shown = if trip {
+            // A trip's frame: its picture kept as the main frame the next frame's first job copies (`held_main`), and the display
+            // buffer, as the copy above left it, shown.
+            let held = match flip {
+                Some(h) => h,
+                None => d.create_texture(&wgpu::TextureDescriptor { label: Some("main frame a trip's frame left"), size: extent, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: pic.tex.format(), usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST, view_formats: &[] }),
+            };
+            enc.copy_texture_to_texture(pic.tex.as_image_copy(), held.as_image_copy(), extent);
+            self.held_main = Some(held);
+            &gpu.ee_textures.targets[&crate::eedraw::DISPLAY].tex
+        } else if on_main {
             if let Some(t) = gpu.ee_textures.targets.get(&crate::eedraw::DISPLAY).filter(|_| !deferred) {
                 enc.copy_texture_to_texture(
                     wgpu::TexelCopyTextureInfo { texture: &pic.tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
@@ -2736,6 +2776,11 @@ impl Native {
         } else {
             &gpu.ee_textures.targets[&crate::eedraw::DISPLAY].tex
         };
+        // Another frame that draws onto the main frame leaves there what a trip's frame left no longer (the next level's fade draws
+        // black into it first, field 2868): no trip frame's picture for the next frame's first job to copy.
+        if !trip && drew_main {
+            self.held_main = None;
+        }
         tm.mark("encode");
         let times = self.rt.as_ref().and_then(|r| r.times.as_ref());
         if let Some(t) = times {

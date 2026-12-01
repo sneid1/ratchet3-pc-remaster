@@ -3474,17 +3474,21 @@ impl Screen {
         let caps = surface.get_capabilities(adapter);
         // The picture's bytes are the colours shown: a surface format that stores them as they are (not sRGB-encoded).
         let format = caps.formats.iter().copied().find(|f| !f.is_srgb()).ok_or_else(|| format!("play: the window offers only sRGB formats: {:?}", caps.formats))?;
-        // Mailbox shows each frame as soon as it is drawn without tearing and without waiting for the display; else Immediate,
-        // else FIFO.
-        let modes: &[wgpu::PresentMode] = if fifo { &[wgpu::PresentMode::Fifo] } else { &[wgpu::PresentMode::Mailbox, wgpu::PresentMode::Immediate, wgpu::PresentMode::Fifo] };
+        // Mailbox shows each frame as soon as it is drawn without tearing and without waiting for the display; else FIFO, which
+        // shows it at the next refresh, where the timeline plans it (a picture is presented the refresh before its own). Never
+        // Immediate: it puts the picture on the screen mid-refresh, torn across it. AMD's Windows driver offered the 164242
+        // player's RX 9070 XT no Mailbox (its play.log: "presenting Rgba8Unorm, Immediate"), and report 171447, an RX 6600 XT
+        // on v0.4.0: "it is very uncomfortable to see screen tearing when rotating the camera". FIFO in place of Immediate, the
+        // timeline at 144 Hz on the the second PC (hidden, Veldin, fields 600 to 2400): 143.8 pictures a second, each at its planned
+        // refresh, against Mailbox's 144.0.
+        let modes: &[wgpu::PresentMode] = if fifo { &[wgpu::PresentMode::Fifo] } else { &[wgpu::PresentMode::Mailbox, wgpu::PresentMode::Fifo] };
         let present_mode = modes.iter().copied().find(|m| caps.present_modes.contains(m)).ok_or("play: no present mode")?;
         let size = window.inner_size();
         let mut config = surface.get_default_config(adapter, size.width.max(1), size.height.max(1)).ok_or("play: the window's surface has no configuration for the GPU")?;
         config.format = format;
         config.present_mode = present_mode;
         // Mailbox with a third image: FRAME PACING UNCAPPED presents each picture as soon as it is done, often while one is shown
-        // and one waits, and the newest replaces the waiting one, so the lag does not grow. Immediate and FIFO keep one frame in
-        // flight.
+        // and one waits, and the newest replaces the waiting one, so the lag does not grow. FIFO keeps one frame in flight.
         config.desired_maximum_frame_latency = if present_mode == wgpu::PresentMode::Mailbox { 2 } else { 1 };
         surface.configure(device, &config);
         println!("play: presenting {format:?}, {present_mode:?}, on {} ({:?})", adapter.get_info().name, adapter.get_info().backend);
