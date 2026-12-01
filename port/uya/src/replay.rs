@@ -929,6 +929,38 @@ impl Replay {
         &self.stale
     }
 
+    /// What puts picture `pic` (this snapshot's, at its size) into the display buffer: None for a frame the renderer drew, whose
+    /// own commands put its picture there. It holds the textures and the downsample's pipelines, not the replay, whose frame set
+    /// is let go as before (`_set`).
+    pub(crate) fn display_copy(&self, pic: &wgpu::Texture) -> Option<DisplayCopy> {
+        let (display, display_gs) = self.display.clone()?;
+        Some(DisplayCopy { field: self.field, pic: pic.clone(), size: self.size, display, display_gs, shadows: self.shadows.clone() })
+    }
+}
+
+/// A scene snapshot's picture for the display buffer (`Replay::display_copy`): the picture of frame `field`, the display buffer
+/// and its copy at the GS's size, and the downsample's pipelines.
+pub(crate) struct DisplayCopy {
+    pub(crate) field: u64,
+    pic: wgpu::Texture,
+    size: (u32, u32),
+    display: wgpu::Texture,
+    display_gs: wgpu::Texture,
+    shadows: std::sync::Arc<crate::eedraw::Pipelines>,
+}
+
+impl DisplayCopy {
+    /// The picture into the display buffer and its copy at the GS's size: what a later frame's grab (`Native::render`'s download
+    /// of the frame before) and its draws sampling the display buffer (`eedraw::DISPLAY`: the Flux Rifle's scope, the charged
+    /// Shock Blaster's flash) read.
+    pub(crate) fn record(&self, device: &wgpu::Device, enc: &mut wgpu::CommandEncoder) {
+        enc.copy_texture_to_texture(self.pic.as_image_copy(), self.display.as_image_copy(), wgpu::Extent3d { width: self.size.0, height: self.size.1, depth_or_array_layers: 1 });
+        self.shadows.downsample(device, enc, &self.display, &self.display_gs, crate::eedraw::display_gs_map(self.size));
+    }
+}
+
+impl Replay {
+
     /// The picture `alpha` of the way from the frame before to this one, into `t` (the replay's own size), recorded into `enc`;
     /// its view written into the frame's view buffer now (`queue`), so `enc` is submitted before the frame is drawn again. With
     /// DLSS the commands before its own go to `done` (`play`), submitted before `enc`, and the pictures are drawn in the order
@@ -963,11 +995,11 @@ impl Replay {
         // The static world is a part of its own, finished while the rest is recorded and finished (`Chunks`).
         done.encoder(std::mem::replace(enc, device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("native picture part") })))?;
         play(&self.cmds, enc, t, &Ctx { device, view_bg: &self.view_bg, shadows: &self.shadows, ao: &self.ao, light_shadows: &self.light_shadows, reflections: &self.reflections, shafts: &self.shafts, cam: &cam, fog: &self.fog, fresh, profile, upscale: self.upscale.as_deref().zip(shot.as_ref()) }, done)?;
-        // The display buffer holds the game's own frame (what a later frame's grab and a pause take), never a picture between
-        // two frames.
-        if let Some((display, display_gs)) = self.display.as_ref().filter(|_| alpha >= 0.9995) {
-            enc.copy_texture_to_texture(t.tex.as_image_copy(), display.as_image_copy(), wgpu::Extent3d { width: t.size.0, height: t.size.1, depth_or_array_layers: 1 });
-            self.shadows.downsample(device, enc, display, display_gs, crate::eedraw::display_gs_map(t.size));
+        // The display buffer holds the game's own frame (what a later frame's grab and a pause take): a picture at the frame's own
+        // time puts itself there. One between two frames is put there by the presenter only once a later frame's picture is
+        // recorded (`play` `Timeline::record`), the frame's last: the frame's own later pictures would read their own.
+        if let Some(c) = self.display_copy(t.tex).filter(|_| alpha >= 0.9995) {
+            c.record(device, enc);
         }
         total.end(enc);
         if let Some(p) = profile { p.resolve(enc); }

@@ -415,7 +415,7 @@ fn level_chunk(t: &mut Tracker, file: &mut Node, b: &[u8], at: u64, size: u64, s
     if ok {
         let la = t.line("LEVEL level chunk", "terrain stream: LZ stream", "lz::unpack", "func_L01_00433EA0 (called by func_L01_004282C0)", Space::Disc);
         terrain = lz_data(t, &mut region, la, &b[a..c], a as u64, (c - a) as u64, "LEVEL level chunk terrain (unpacked)", |t, root, data| {
-            crate::terrain::terrain(t, root, 0, data, sets, zones)
+            crate::terrain::terrain(t, root, 0, data, crate::terrain::Colours::Lit(sets), zones)
         })?;
         let lc = t.line("LEVEL level chunk", "collision stream: LZ stream", "lz::unpack", "func_L01_00433EA0 (called by func_L01_004282C0)", Space::Disc);
         lz_block(t, &mut region, lc, &b[c..], c as u64, (b.len() - c) as u64, "LEVEL level chunk collision (unpacked)", |t, root, data| {

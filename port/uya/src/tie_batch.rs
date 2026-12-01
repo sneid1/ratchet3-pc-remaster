@@ -73,7 +73,7 @@ pub(crate) fn order(materials: &[Materials], draws: &[TieDraw], found: &mut Vec<
     for dr in draws {
         let m = &materials[dr.test];
         let (_, fails) = m.keys.get(&dr.key).ok_or("native: a tie texture setting made at load is missing")?;
-        found.push((*fails, m.fb_only as usize));
+        found.push((crate::objects::tie_fails(m, *fails), m.fb_only as usize));
     }
     let shine = |dr: &TieDraw| dr.key.5 == Blend::AddDst;
     let opaque = |at: usize| draws[at].key.5 == Blend::Replace && !found[at].0;
@@ -233,7 +233,7 @@ impl TieBatch {
                     buffers: &[Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<crate::objects::TieCorner>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &attrs })],
                 },
                 primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
-                depth_stencil: Some(wgpu::DepthStencilState { format: crate::native::DEPTH, depth_write_enabled: Some(depth_write), depth_compare: Some(wgpu::CompareFunction::GreaterEqual), stencil: Default::default(), bias: Default::default() }),
+                depth_stencil: Some(wgpu::DepthStencilState { format: crate::native::DEPTH, depth_write_enabled: Some(depth_write), depth_compare: Some(if entry == "batch_fail" { crate::objects::FAIL_DEPTH } else { wgpu::CompareFunction::GreaterEqual }), stencil: Default::default(), bias: Default::default() }),
                 multisample: Default::default(),
                 fragment: Some(wgpu::FragmentState {
                     module: &module,

@@ -71,13 +71,14 @@ pub const OPTIONS: &[Opt] = &[
     // The heights below 1080 for integrated and older GPUs (a v0.1.3 player on a Ryzen 5 4600G's Radeon graphics: 20 to 22
     // pictures a second in Veldin at 1080, "nothing I do changes the fact that it stays at 20 fps": no setting was cheaper than
     // the Original preset at 1080). A picture smaller than the window is brought up to it edge-directed and sharpened
-    // (`play.rs` `Screen::window_copy`), as the movies are.
+    // (`play.rs` `Screen::window_copy`), as the movies are. 800P: a screen 800 lines high's own (the Steam Deck's 1280 x 800), where
+    // 1080P drew 1.8 times its pixels and 720P was brought up to it; a new profile on such a screen starts at it (`play.rs`).
     Opt {
         key: "resolution",
         tab: Tab::Display,
         name: "RESOLUTION",
-        values: &[("540", "540P"), ("720", "720P"), ("900", "900P"), ("1080", "1080P"), ("1440", "1440P"), ("2160", "2160P (4K)")],
-        default: 3,
+        values: &[("540", "540P"), ("720", "720P"), ("800", "800P"), ("900", "900P"), ("1080", "1080P"), ("1440", "1440P"), ("2160", "2160P (4K)")],
+        default: 4,
         presets: None,
         about: "The height the world is drawn at, scaled to the window. Lower is faster on integrated and older GPUs; higher is sharper.",
     },
@@ -427,7 +428,7 @@ pub fn index(key: &str) -> usize {
 }
 
 /// The resolutions offered: the native picture's height (the resolution option's values).
-pub const HEIGHTS: [u32; 6] = [540, 720, 900, 1080, 1440, 2160];
+pub const HEIGHTS: [u32; 7] = [540, 720, 800, 900, 1080, 1440, 2160];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Settings {

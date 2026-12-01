@@ -238,7 +238,7 @@ impl Batch {
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: crate::native::DEPTH,
                     depth_write_enabled: Some(!fail),
-                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                    depth_compare: Some(if fail { crate::objects::FAIL_DEPTH } else { wgpu::CompareFunction::GreaterEqual }),
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
@@ -739,14 +739,10 @@ struct BatchMat { value: Mat, geo: vec4<f32>, lay: vec4<u32> };
 @group(1) @binding(0) var<storage, read> batch_materials: array<BatchMat>;
 @group(1) @binding(1) var tex: texture_2d_array<f32>;
 @group(1) @binding(2) var smp: sampler;
-var<private> mat: Mat;
-var<private> geo: vec4<f32>;
-var<private> lay: vec4<u32>;
+// The pixel's entry of the table: its values are read where the pixel uses them (`from_table`).
+var<private> mid: u32;
 fn select_material(id: u32) {
-    let b = batch_materials[id];
-    mat = b.value;
-    geo = b.geo;
-    lay = b.lay;
+    mid = id;
 }
 fn array_uv(uv: vec2<f32>) -> vec2<f32> {
     let held = select(fract(uv), clamp(uv, geo.zw, vec2<f32>(1.0) - geo.zw), vec2<bool>(lay.y != 0u, lay.z != 0u));
@@ -772,7 +768,7 @@ fn array_level(uv: vec2<f32>, lod: f32) -> vec4<f32> {
 @fragment fn batch_fail(i: VOut) -> FOut { select_material(i.material); return fs_fail(i); }
 "#,
         );
-        return s;
+        return from_table(&s, &[("mat", "batch_materials[mid].value"), ("geo", "batch_materials[mid].geo"), ("lay", "batch_materials[mid].lay")]);
     }
     s.push_str(
         r#"
@@ -780,16 +776,10 @@ struct BatchMat { value: Mat, slots0: vec4<u32>, slots1: vec4<u32>, slots2: vec4
 @group(1) @binding(0) var<storage, read> batch_materials: array<BatchMat>;
 @group(1) @binding(1) var batch_textures: binding_array<texture_2d<f32>>;
 @group(1) @binding(2) var batch_samplers: binding_array<sampler>;
-var<private> mat: Mat;
-var<private> slots0: vec4<u32>;
-var<private> slots1: vec4<u32>;
-var<private> slots2: vec4<u32>;
+// The pixel's entry of the table: its values are read where the pixel uses them (`from_table`).
+var<private> mid: u32;
 fn select_material(id: u32) {
-    let b = batch_materials[id];
-    mat = b.value;
-    slots0 = b.slots0;
-    slots1 = b.slots1;
-    slots2 = b.slots2;
+    mid = id;
 }
 @fragment fn batch_surface(i: VOut) -> SurfaceOut { select_material(i.material); return fs_surface(i); }
 @fragment fn batch_pass(i: VOut) -> FOut { select_material(i.material); return fs_pass(i); }
@@ -823,8 +813,36 @@ fn select_material(id: u32) {
             );
         }
     }
-    s.replace(", smp,", ", batch_samplers[slots1.w],")
-        .replace(", msmp,", ", batch_samplers[slots2.x],")
+    let s = s.replace(", smp,", ", batch_samplers[slots1.w],").replace(", msmp,", ", batch_samplers[slots2.x],");
+    from_table(&s, &[("mat", "batch_materials[mid].value"), ("slots0", "batch_materials[mid].slots0"), ("slots1", "batch_materials[mid].slots1"), ("slots2", "batch_materials[mid].slots2")])
+}
+
+/// `s` with each read of a value of the pixel's material (`name.`, as `names` give them, and not the end of a longer name or of
+/// a field) made a read of its entry in the table (`by.`): the batch's pixel stage reads its material's values where it uses
+/// them, not the whole entry (288 bytes) into the pixel's own variables before it runs. The entry is the pixel's own, from its
+/// vertices (a span holds the draws of many materials): copied whole, it was read in full by every pixel, where the common
+/// shader reads a uniform buffer per draw. The ties' pixels took 4.29 ms against 2.66 drawn material by material (Florana at
+/// 5760 lines, the Steam Deck player's settings, issue #11); reading in place, 3.40, and the vegetation's 0.64 -> 0.51. The values
+/// read are the same: the pictures are byte-identical.
+fn from_table(s: &str, names: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(s.len() + s.len() / 2);
+    let mut i = 0;
+    'scan: while i < s.len() {
+        let before = s[..i].bytes().next_back();
+        if !before.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.') {
+            for (name, by) in names {
+                if s[i..].starts_with(name) && s[i + name.len()..].starts_with('.') {
+                    out.push_str(by);
+                    i += name.len();
+                    continue 'scan;
+                }
+            }
+        }
+        let c = s[i..].chars().next().expect("a character at a char boundary");
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
 }
 
 impl Drop for Batch {

@@ -2108,7 +2108,8 @@ fn rd_f32(ram: &[u8], a: usize) -> Result<f32, String> {
 fn moby_key(t: &uyafmt::moby::TextureSetup, rec: &[u8; 16], src: u32, specials: u32, own: Option<u32>) -> Result<(u32, Key), String> {
     match t.local {
         -2 | -3 => return Ok((0, (specials + (-2 - t.local) as u32, true, true, t.mmin, tex1_k(t.k).to_bits(), Blend::Alpha, 0))),
-        // -1: TEX0 0x80000004CC007FFB, the 8 x 8 PSMCT32 texture at GS block 0x3FFB (zeros), after the two specials.
+        // -1: TEX0 0x80000004CC007FFB, the 8 x 8 PSMCT32 texture at GS block 0x3FFB (the front end's, every texel 0x80808080:
+        // `native.rs`), after the two specials.
         -1 => return Ok((0, (specials + 2, true, true, t.mmin, tex1_k(t.k).to_bits(), Blend::Alpha, 0))),
         l if l < 0 => return Err(format!("native: moby texture setup with the special number {l}")),
         _ => {}

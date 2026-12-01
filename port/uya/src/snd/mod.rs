@@ -1187,6 +1187,7 @@ impl Engine {
         };
         self.banks[bi].live = false;
         let gone: Vec<u32> = self.insts.iter().filter(|i| i.bank == bi).map(|i| i.handle).collect();
+        let alive = self.alive_by_sound(bi);
         for &h in &gone {
             self.stop(h, true);
         }
@@ -1198,7 +1199,12 @@ impl Engine {
             i.children.retain(|c| !gone.contains(c));
         }
         if !gone.is_empty() {
-            println!("sound: tick {}: bank {handle} unloaded with {} of its sounds playing", self.ticks, gone.len());
+            println!(
+                "sound: tick {}: bank {handle} unloaded with {} of its sounds playing (a bank of {} sounds): {alive}",
+                self.ticks,
+                gone.len(),
+                self.banks[bi].bank.sounds.len()
+            );
         }
         let b = &mut self.banks[bi].bank;
         b.sounds.clear();
@@ -1207,6 +1213,50 @@ impl Engine {
         b.kids.clear();
         b.samples.clear();
         self.banks[bi].pcm.clear();
+    }
+
+    /// The sounds of bank `bi` still playing, by sound: how many, how many the game let go, how many are paused, their voices
+    /// (looping, paused), whether their commands still run, the oldest's age and the longest since the game last changed one
+    /// (0x21, 0x1B). A weapon's bank is unloaded at each weapon change; both players' logs of the Shock Blaster's noisy loop
+    /// (RecompLauncher 164242, 169739) show one unloaded with 20 to 45 sounds playing after a minute or two of a weapon's use,
+    /// where every other unload had one to five: sounds that never ended, which only the unload stopped ("kinda fades away with
+    /// other weapons"). This says which sounds those were and why they had not ended.
+    fn alive_by_sound(&self, bi: usize) -> String {
+        let ticks = self.ticks;
+        let mut by: std::collections::BTreeMap<usize, [u64; 9]> = std::collections::BTreeMap::new();
+        for i in self.insts.iter().filter(|i| i.bank == bi) {
+            let e = by.entry(i.sound).or_insert([0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            let voices = i.voices.iter().filter_map(|&v| self.voices[v].as_ref());
+            e[0] += 1;
+            e[1] += u64::from(i.let_go);
+            e[2] += u64::from(i.paused);
+            for v in voices {
+                e[3] += 1;
+                e[4] += u64::from(v.loops());
+                e[5] += u64::from(v.paused);
+            }
+            e[6] += u64::from(i.cmd != -1);
+            e[7] = e[7].max(ticks - i.born);
+            e[8] = e[8].max(if i.held == 0 { ticks - i.born } else { ticks - i.held });
+        }
+        let parts: Vec<String> = by
+            .iter()
+            .map(|(s, e)| {
+                format!(
+                    "sound {s} x{} (let go {}, paused {}, {} voices, {} looping, {} paused, commands running {}, oldest {:.1} s, unchanged by the game for up to {:.1} s)",
+                    e[0],
+                    e[1],
+                    e[2],
+                    e[3],
+                    e[4],
+                    e[5],
+                    e[6],
+                    e[7] as f64 / 240.0,
+                    e[8] as f64 / 240.0
+                )
+            })
+            .collect();
+        parts.join("; ")
     }
 
     /// The volume of a voice group, 0..0x400 (989snd FUN_0001ac0c); group 0x10 is the master volume. Group 15 does nothing (the
@@ -1354,7 +1404,7 @@ impl Engine {
         }
         self.stream_tick();
         self.reverb.tick();
-        if self.ticks % 240 == 0 && watch_on() {
+        if self.ticks % 240 == 0 {
             self.voice_census();
         }
         if self.ticks % 2400 == 0 && watch_on() {
@@ -1476,20 +1526,40 @@ impl Engine {
         }
     }
 
-    /// Once a second: a looping voice that has sounded for 20 s or more is told once, with its sound (playing, or how it ended).
-    /// A voice a gone sound left sounding is in no sound to stop it.
+    /// Once a second: a looping voice that has sounded for 20 s or more is told once, with its sound (playing, or how it ended):
+    /// always one of a weapon bank's sound or of no sound (a gone sound left it sounding: nothing can stop it), every one with
+    /// UYA_SNDWATCH. A player's Shock Blaster loop (RecompLauncher 164242: "kinda fades away with other weapons") is one of those.
     fn voice_census(&mut self) {
         let ticks = self.ticks;
         let live: std::collections::HashSet<u32> = self.voices.iter().flatten().map(|v| v.owner).collect();
         self.gone.retain(|h, _| live.contains(h));
         for n in 0..VOICES {
             let Some(v) = self.voices[n].as_ref() else { continue };
-            if !v.active || !v.loops() || stream::is_stream(v.owner) || ticks - v.born < 4800 || self.census_told >= CENSUS_TOLD || !self.long_told.insert((n, v.born)) {
+            if !v.active || !v.loops() || stream::is_stream(v.owner) || ticks - v.born < 4800 || self.census_told >= CENSUS_TOLD || self.long_told.contains(&(n, v.born)) {
                 continue;
             }
+            let owner = self.insts.iter().find(|i| i.handle == v.owner);
+            // Always told: a weapon bank's loop (no weapon sound holds a loop for 20 s) and a loop no sound owns (nothing can stop
+            // it). A level's own long loops (its ambience) only with UYA_SNDWATCH (the owner, 25 November 2026: the census off).
+            if !watch_on() && owner.is_some_and(|i| self.banks[i.bank].bank.id != WEAPON_BANK) {
+                continue;
+            }
+            self.long_told.insert((n, v.born));
             self.census_told += 1;
-            let whose = match (self.insts.iter().find(|i| i.handle == v.owner), self.gone.get(&v.owner)) {
-                (Some(i), _) => format!("playing: bank {} (SBlk id {:#x}) sound {}{}", i.bank + 1, self.banks[i.bank].bank.id, i.sound, if i.let_go { ", let go" } else { "" }),
+            let whose = match (owner, self.gone.get(&v.owner)) {
+                (Some(i), _) => format!(
+                    "playing: bank {} (SBlk id {:#x}) sound {}, started tick {}, the game last changed it at tick {}, {}{}, command {}, {} voices, {} children",
+                    i.bank + 1,
+                    self.banks[i.bank].bank.id,
+                    i.sound,
+                    i.born,
+                    i.held,
+                    if i.let_go { "let go" } else { "not let go" },
+                    if i.paused { ", paused" } else { "" },
+                    i.cmd,
+                    i.voices.len(),
+                    i.children.len()
+                ),
                 (None, Some((b, s, at, why))) => format!("gone: bank {} (SBlk id {:#x}) sound {s}, ended at tick {at}: {why}", b + 1, self.banks[*b].bank.id),
                 (None, None) => "gone, how unknown".to_string(),
             };
@@ -1525,17 +1595,15 @@ impl Engine {
                 i.voices.len()
             );
         }
-        if !watch_on() {
-            return;
-        }
         let weapon = self.banks[self.insts[k].bank].bank.id == WEAPON_BANK;
         let i = &mut self.insts[k];
         let at = self.ticks;
         let why = i.end.take().unwrap_or_else(|| default.to_string());
+        // The census of long voices (always on) needs to know how a sound that left voices sounding ended.
         if !i.voices.is_empty() {
             self.gone.insert(i.handle, (i.bank, i.sound, at, why.clone()));
         }
-        if weapon && i.held != 0 && at - i.held <= 8 && at - i.born > 120 {
+        if watch_on() && weapon && i.held != 0 && at - i.held <= 8 && at - i.born > 120 {
             let e = Ended { bank: i.bank, sound: i.sound, handle: i.handle, born: i.born, held: i.held, at, why };
             self.ended.retain(|x| at - x.at <= 60);
             self.ended.push(e);

@@ -998,7 +998,12 @@ struct Fast {
     size: (f32, f32),
     /// Whether it was drawn into the main frame (a water pass's translucent layer is read from those alone).
     main: bool,
+    /// The step it went into (`raw`'s index: the last, or the earlier one of its kind it was merged into).
+    step: usize,
 }
+
+/// How many steps back a world triangle looks for a step of its own kind to join (`build`, `merge`).
+const MERGE_BACK: usize = 8;
 
 /// Whether `a` and `b` have the GS state `same_state` compares.
 fn same_gs(a: &EePrim, b: &EePrim) -> bool {
@@ -1076,7 +1081,7 @@ fn triangle(p: &EePrim, pre: Option<&Pre>, wide_row: bool, memo: &mut Option<((S
             verts.v[..3].copy_from_slice(&w);
             verts.n = 3;
         }
-        None => tri_verts(p, st.look(), worlds, &known, proj, cam, verts),
+        None => tri_verts(p, st.look(), worlds, &known, proj, cam, verts, 0),
     }
     Ok(swapped.is_some())
 }
@@ -1091,7 +1096,13 @@ fn row_start(p: &EePrim) -> bool {
 /// For each primitive, whether it is over the main frame's whole width (PLAN 4.2: drawn across the whole wide picture when 2D,
 /// `TriState::wide`): its window x (less XYOFFSET) from pixel 0 to 511 (a fade, the letterbox, a full-view pass), alone or as
 /// one of a row of primitives of the same GS state and height, each starting where the last ends (the pause's dimming: sixteen
-/// sprites 32 pixels wide).
+/// sprites 32 pixels wide), or over the same span as the one before: a quad sent as a two-triangle strip. The screen warps draw
+/// their quads so (the boot program's quad at 0x403CA8: PRIM 0x154, four vertices): the Shock Cannon's (Veldin 0x388508) four
+/// mirrored quarters of texture 66 into the frame's alpha, then the frame's copy mixed in by it. Each quarter's second triangle
+/// spans what its first does, so the row ended there: in each half of the screen two triangles were drawn as the 2D layer in
+/// the middle and two across the wide picture, and the alpha they left was a broken mask with straight edges and gaps over the
+/// sides, where the alpha the scenery had written stayed; the copy, magnified, showed through it as panes and dark wedges, in
+/// one spot and not in another nearby (the player, 1 December 2026, the charged Shock Cannon at 2560 x 1440).
 ///
 /// `starts`: `row_start` of each primitive, made on the crew's threads (`prepare`).
 fn full_width(prims: &[(usize, EePrim)], starts: &[bool]) -> Vec<bool> {
@@ -1113,18 +1124,19 @@ fn full_width(prims: &[(usize, EePrim)], starts: &[bool]) -> Vec<bool> {
             continue;
         }
         let first = carry.take().unwrap_or_else(|| span(p));
-        let mut hi = first[1];
+        // The last piece's ends across: the next primitive starts at `hi`, or spans the same (the strip's other triangle).
+        let (mut lo, mut hi) = (first[0], first[1]);
         let mut j = i + 1;
         while let Some((_, q)) = prims.get(j) {
             if state(q) != state(p) {
                 break;
             }
             let s = span(q);
-            if s[0] != hi || (s[2], s[3]) != (first[2], first[3]) {
+            if !(s[0] == hi || (s[0], s[1]) == (lo, hi)) || (s[2], s[3]) != (first[2], first[3]) {
                 carry = Some(s);
                 break;
             }
-            hi = s[1];
+            (lo, hi) = (s[0], s[1]);
             j += 1;
         }
         // A row within a narrower scissor is clipped to a box of the 2D layer, not a pass over the whole picture: the MAP's and
@@ -1222,9 +1234,11 @@ fn prepare(prims: &[(usize, EePrim)], proj: &Projection, cam: &Camera, out: &mut
             _ => {
                 let mut part = parts[k - 2].lock().expect("a chunk of the crew's fill");
                 let mut start = start_parts[k - 2].lock().expect("a chunk of the crew's row starts");
-                for (j, slot) in part.iter_mut().enumerate() {
+                for j in 0..part.len() {
                     let i = (k - 2) * PRE_CHUNK + j;
-                    *slot = pre_of(prims, proj, cam, i);
+                    // The chunk's primitive before, made just now (a strip's triangle takes two of its vertices from it).
+                    let (made, rest) = part.split_at_mut(j);
+                    rest[0] = pre_of(prims, proj, cam, i, made.last().and_then(|q| q.as_ref()));
                     start[j] = row_start(&prims[i].1);
                 }
             }
@@ -1235,8 +1249,13 @@ fn prepare(prims: &[(usize, EePrim)], proj: &Projection, cam: &Camera, out: &mut
     (problems.into_inner().expect("lock").expect(&take("prompts")), full_width(prims, &starts), pass_of.into_inner().expect("lock").expect(&take("passes")))
 }
 
-/// `Pre` of primitive `i` (`prepare`).
-fn pre_of(prims: &[(usize, EePrim)], proj: &Projection, cam: &Camera, i: usize) -> Option<Pre> {
+/// `Pre` of primitive `i` (`prepare`); `prev`, the primitive before's, when it was made.
+///
+/// A triangle strip's triangle shares its first two vertices with the triangle before it (the GS keeps a strip's last two). When
+/// that one has the same state (`strip_shares`), their world positions and depths, and its vertices in the world, are the same
+/// values made from the same vertices with the same state: they are taken from `prev`, and only the third vertex is made. The
+/// sea's and the river's passes (Marcadia's, Florana's: 21,000 triangles a frame) are strips.
+fn pre_of(prims: &[(usize, EePrim)], proj: &Projection, cam: &Camera, i: usize, prev: Option<&Pre>) -> Option<Pre> {
     {
         let p = &prims[i].1;
         if !(3..=5).contains(&(p.prim & 7)) || p.verts.len() != 3 {
@@ -1247,7 +1266,11 @@ fn pre_of(prims: &[(usize, EePrim)], proj: &Projection, cam: &Camera, i: usize) 
         if p.test >> 16 & 1 == 0 || ztst == 1 {
             return Some(Pre { known: [([0.0; 3], 0.0); 3], screen: true, flat: false, world: None });
         }
-        let known: [([f32; 3], f32); 3] = std::array::from_fn(|i| world_depth(proj, cam, p.verts[i].x, p.verts[i].y, p.verts[i].z));
+        let shared = prev.filter(|_| i > 0 && strip_shares(&prims[i - 1].1, p));
+        let known: [([f32; 3], f32); 3] = match shared {
+            Some(q) => [q.known[1], q.known[2], world_depth(proj, cam, p.verts[2].x, p.verts[2].y, p.verts[2].z)],
+            None => std::array::from_fn(|i| world_depth(proj, cam, p.verts[i].x, p.verts[i].y, p.verts[i].z)),
+        };
         let screen = ztst == 2 && known.iter().all(|k| k.1 < crate::native::NEAR);
         // Into another frame buffer a Z-tested primitive is drawn flat: at its GS positions in that buffer, with its GS Z.
         let flat = !screen && (buffer(p.frame, p.frame >> 16) != MAIN || known.iter().any(|k| k.1 < crate::native::NEAR));
@@ -1255,11 +1278,29 @@ fn pre_of(prims: &[(usize, EePrim)], proj: &Projection, cam: &Camera, i: usize) 
             let size = if p.prim & 0x10 == 0 { (1.0, 1.0) } else { ((1u64 << (p.tex0 >> 26 & 15)) as f32, (1u64 << (p.tex0 >> 30 & 15)) as f32) };
             let look = Look { screen: false, flat: false, size, map: None, decal: decal(p), window: None, wide: false };
             let mut out = TriVerts { n: 0, v: bytemuck::Zeroable::zeroed() };
-            tri_verts(p, look, &mut Worlds::default(), &known.map(Some), proj, cam, &mut out);
+            // Gouraud shaded (IIP 1): each vertex its own colour (with IIP 0 the third vertex's colour is every vertex's).
+            let keep = match shared.and_then(|q| q.world.as_ref()).filter(|_| p.prim & 8 != 0) {
+                Some((w, _)) => {
+                    (out.v[0], out.v[1]) = (w[1], w[2]);
+                    2
+                }
+                None => 0,
+            };
+            tri_verts(p, look, &mut Worlds::default(), &known.map(Some), proj, cam, &mut out, keep);
             ([out.v[0], out.v[1], out.v[2]], size)
         });
         Some(Pre { known, screen, flat, world })
     }
+}
+
+/// Whether triangle `b` is the next of a triangle strip after `a` with the same state (the same `EeState`, which the walk shares
+/// while no register of it changes): `b`'s first two vertices are `a`'s last two, field for field (`pre_of`).
+fn strip_shares(a: &EePrim, b: &EePrim) -> bool {
+    let same = |u: &crate::effects::GsVertex, v: &crate::effects::GsVertex| {
+        u.s.to_bits() == v.s.to_bits() && u.t.to_bits() == v.t.to_bits() && u.q.to_bits() == v.q.to_bits() && u.rgba == v.rgba && u.x.to_bits() == v.x.to_bits() && u.y.to_bits() == v.y.to_bits()
+            && u.z.to_bits() == v.z.to_bits() && u.f == v.f && u.u.to_bits() == v.u.to_bits() && u.v.to_bits() == v.v.to_bits()
+    };
+    std::sync::Arc::ptr_eq(&a.st, &b.st) && b.prim & 7 == 4 && a.verts.len() == 3 && b.verts.len() == 3 && same(&a.verts[1], &b.verts[0]) && same(&a.verts[2], &b.verts[1])
 }
 
 /// TFX 1 (DECAL) of a textured primitive: the texel as it is (`tri_verts`).
@@ -1578,8 +1619,9 @@ impl TriVerts {
 }
 
 /// A primitive's vertices in the native picture (`screen`: in its coordinates) or the world, with the coordinates its state's
-/// texture and map give them.
-fn tri_verts(p: &EePrim, look: Look, worlds: &mut Worlds, known: &[Option<([f32; 3], f32)>; 3], proj: &Projection, cam: &Camera, out: &mut TriVerts) {
+/// texture and map give them. A triangle's first `keep` vertices are in `out` already (`pre_of`: a strip's two shared).
+#[allow(clippy::too_many_arguments)]
+fn tri_verts(p: &EePrim, look: Look, worlds: &mut Worlds, known: &[Option<([f32; 3], f32)>; 3], proj: &Projection, cam: &Camera, out: &mut TriVerts, keep: usize) {
     let Look { screen, flat, size, map, decal, window, wide } = look;
     let kick = p.verts[p.verts.len() - 1].rgba;
     let (tw, th) = ((1u64 << (p.tex0 >> 26 & 15)) as f32, (1u64 << (p.tex0 >> 30 & 15)) as f32);
@@ -1659,8 +1701,8 @@ fn tri_verts(p: &EePrim, look: Look, worlds: &mut Worlds, known: &[Option<([f32;
         let mut c = |x: &crate::effects::GsVertex, y: &crate::effects::GsVertex| vertex(b, x.x, y.y, [if std::ptr::eq(x, a) { sa[0] } else { sb[0] }, if std::ptr::eq(y, a) { sa[1] } else { sb[1] }, 1.0], None);
         *out = TriVerts { n: 6, v: [c(a, a), c(b, a), c(a, b), c(b, a), c(b, b), c(a, b)] };
     } else {
-        out.n = 0;
-        for (i, v) in p.verts.iter().enumerate() {
+        out.n = keep;
+        for (i, v) in p.verts.iter().enumerate().skip(keep) {
             out.v[out.n] = vertex(v, v.x, v.y, stq(v), known[i]);
             out.n += 1;
         }
@@ -1749,8 +1791,9 @@ pub(crate) enum Step {
     /// in the target's pixels: x0, y0, x1, y1); at the GS's positions with the GS's depth when `flat` is set (`TriState::flat`).
     /// `reach`: for a draw into the main frame whose copy is read only as its GS blend's destination (`TriState::dst_only`), the
     /// rectangle of the picture (x0, y0, x1, y1, within `scissor`) holding every pixel its triangles can draw, from the frame's
-    /// own view (empty when none can): only that much of the copy is ever read.
-    Draw { draws: Vec<Draw>, set: u16, screen: bool, flat: bool, target: u32, snap: Option<u32>, scissor: [u32; 4], reach: Option<[u32; 4]> },
+    /// own view (empty when none can): only that much of the copy is ever read. `indexed`: the draws' `first` and `count` are of
+    /// `EeDraw::indices`, not of the vertices (a step later triangles were merged into, `build`).
+    Draw { draws: Vec<Draw>, set: u16, screen: bool, flat: bool, target: u32, snap: Option<u32>, scissor: [u32; 4], reach: Option<[u32; 4]>, indexed: bool },
     /// The water reflections (`reflections.rs`) over a pass's level water triangles drawn so far: a range of `EeDraw::water`.
     Reflect(std::ops::Range<u32>),
     /// Each pixel's depth into the main frame's alpha (Aquatos' distance blur, `DepthAlpha`).
@@ -1782,6 +1825,11 @@ pub(crate) struct EeDraw {
     pub display: bool,
     /// The water's triangles of the reflections' plane (world positions), which `Step::Reflect` draws.
     pub water: Vec<ObjVertex>,
+    /// The vertices of the merged steps' draws, in their order (`Step::Draw::indexed`).
+    pub indices: Vec<u32>,
+    /// The ms of `build`'s stages (UYA_NATIVE_TIMES): `prepare` (the crew's and this thread's), the primitives read into steps,
+    /// the steps made from them.
+    pub times: [f64; 3],
 }
 
 /// A step being built: its vertices' runs in the frame's vertices (`Runs`), or the shadow faces' two counting lists (put after the
@@ -1820,8 +1868,16 @@ impl Runs {
 /// frame before's, handed back for its room). `water`: the passes' output (`mobies::Walk::passes`) and the reflections' plane,
 /// when the frame's water reflects (`reflections.rs`): each pass's triangles of the plane are drawn again with the reflection
 /// after the pass (`Step::Reflect`), their vertices into `water_verts` (emptied first: the frame before's, for its room).
-pub(crate) fn build(prims: &[(usize, EePrim)], transfers: &[crate::mobies::Transfer], proj: &Projection, cam: &Camera, tex: &mut EeTextures, core_ram: u32, ram: &[u8], boot: &uyafmt::boot::Boot, device: &wgpu::Device, queue: &wgpu::Queue, layout: &wgpu::BindGroupLayout, mut vertices: Vec<ObjVertex>, water: Option<(&[std::ops::Range<usize>], crate::reflections::Plane)>, mut water_verts: Vec<ObjVertex>) -> EeDraw {
+///
+/// `merge`: a world triangle into the main picture that would begin a new step joins the step of its own kind (the same
+/// material set and scissor) up to `MERGE_BACK` steps before it, when every step from that one on is such a world draw at the
+/// same place in the chain. The sea's and the river's passes (Marcadia's, Florana's) alternate two layers strip by strip, a
+/// tinted one and a textured one: 420 steps and 660 draws a frame, each its pipeline, group and scissor set again; merged, two
+/// steps, each drawn from an index list (`EeDraw::indices`). A strip of one layer then lies under every strip of the other
+/// layer, not under the later ones alone: where two strips cross on the screen their order differs.
+pub(crate) fn build(prims: &[(usize, EePrim)], transfers: &[crate::mobies::Transfer], proj: &Projection, cam: &Camera, tex: &mut EeTextures, core_ram: u32, ram: &[u8], boot: &uyafmt::boot::Boot, device: &wgpu::Device, queue: &wgpu::Queue, layout: &wgpu::BindGroupLayout, mut vertices: Vec<ObjVertex>, water: Option<(&[std::ops::Range<usize>], crate::reflections::Plane)>, mut water_verts: Vec<ObjVertex>, merge: bool) -> EeDraw {
     // Each triangle's world positions and vertices, made on the crew's threads (`prepare`).
+    let began = std::time::Instant::now();
     let mut pre = std::mem::take(&mut tex.pre);
     tex.work.frames += 1;
     tex.frame_memo.clear();
@@ -1829,6 +1885,7 @@ pub(crate) fn build(prims: &[(usize, EePrim)], transfers: &[crate::mobies::Trans
     // The frame's text laid out in the vector font before its letters are drawn (`prompts::prepare`), each primitive's row and
     // pass, beside it.
     let (problems, rows, pass_of) = prepare(prims, proj, cam, &mut pre, tex, water.map(|(ranges, _)| ranges));
+    let prepared = began.elapsed().as_secs_f64() * 1000.0;
     // The frame's primitives as they are, which the iterators below shadow.
     let prims_all = prims;
     let mut triangles = 0;
@@ -1841,6 +1898,8 @@ pub(crate) fn build(prims: &[(usize, EePrim)], transfers: &[crate::mobies::Trans
         skip(why);
     }
     let mut raw: Vec<(usize, Raw)> = Vec::new();
+    // The steps later triangles were merged into (`merge`).
+    let mut merged: Vec<usize> = Vec::new();
     let pick = crate::surfaces::Pick::new(cam);
     vertices.clear();
     let mut runs = Runs(vertices);
@@ -1872,14 +1931,23 @@ pub(crate) fn build(prims: &[(usize, EePrim)], transfers: &[crate::mobies::Trans
     let mut restores = transfers.iter().filter(|t| t.dir == 0).peekable();
     // The prompts' plates, each before the primitive it goes behind, and the primitives the prompts take out (`prompts::prepare`:
     // with the keyboard and mouse in a menu, the labels' glyphs).
-    let (mut plates, hidden) = (std::mem::take(&mut tex.prompts.plates).into_iter().peekable(), std::mem::take(&mut tex.prompts.hidden));
+    let (plates, hidden) = (std::mem::take(&mut tex.prompts.plates), std::mem::take(&mut tex.prompts.hidden));
+    // The frame's primitives before which something else comes (a restore, a plate) or which are taken out (`hidden`): the fast
+    // lane below stops at each, for `items` to give what it gives there.
+    let mut due = vec![false; prims.len() + 1];
+    for k in transfers.iter().filter(|t| t.dir == 0).map(|t| t.index).chain(plates.iter().map(|(k, _)| *k)).chain(hidden.iter().copied()) {
+        due[k.min(prims.len())] = true;
+    }
+    let mut plates = plates.into_iter().peekable();
     // `rows`, and `pass_of`: the pass each primitive is read in (the first of `water`'s ranges holding its index), looked up as it
     // goes (both made in `prepare`).
-    let mut own = prims.iter().enumerate().peekable();
+    // The next of the frame's primitives `items` gives (the fast lane below moves it on past the ones it reads itself).
+    let own = std::cell::Cell::new(0usize);
     // The place of the last primitive drawn: the prompts' primitives after the frame's last go there.
-    let mut last_at = 0;
+    let last_at = std::cell::Cell::new(0usize);
     let items = std::iter::from_fn(|| loop {
-        if let Some(&(i, &(at, _))) = own.peek() {
+        let i = own.get();
+        if let Some(&(at, _)) = prims.get(i) {
             if let Some(t) = restores.next_if(|t| t.index <= i) {
                 return Some((at, Err(t)));
             }
@@ -1887,18 +1955,19 @@ pub(crate) fn build(prims: &[(usize, EePrim)], transfers: &[crate::mobies::Trans
                 return Some((at, Ok((Held::Made(Box::new(plate)), false, None))));
             }
         }
-        match own.next() {
+        match prims.get(i) {
             // (a frame with no prompt hides none: its 25,000 primitives are not looked up in the set)
-            Some((i, _)) if !hidden.is_empty() && hidden.contains(&i) => continue,
-            Some((i, (at, p))) => {
-                last_at = *at;
+            Some(_) if !hidden.is_empty() && hidden.contains(&i) => own.set(i + 1),
+            Some((at, p)) => {
+                own.set(i + 1);
+                last_at.set(*at);
                 return Some((*at, Ok((Held::Frame(p), rows[i], Some(i)))));
             }
             None => {
                 if let Some(t) = restores.next() {
                     return Some((crate::mobies::AFTER_EFFECTS, Err(t)));
                 }
-                return plates.next().map(|(_, plate)| (last_at, Ok((Held::Made(Box::new(plate)), false, None))));
+                return plates.next().map(|(_, plate)| (last_at.get(), Ok((Held::Made(Box::new(plate)), false, None))));
             }
         }
     });
@@ -2014,10 +2083,11 @@ pub(crate) fn build(prims: &[(usize, EePrim)], transfers: &[crate::mobies::Trans
             && same_gs(&prims_all[f.index].1, p)
             && let Some(Pre { screen: false, flat: false, world: Some((w, size)), .. }) = pre[i].as_ref()
             && *size == f.size
-            && let Some((a, Raw::Draw(d, ..))) = raw.last_mut()
+            && let Some((a, Raw::Draw(d, ..))) = raw.get_mut(f.step)
             && *a == at
             && let Some((k, r)) = d.last_mut()
             && *k == f.key
+            && r.end as usize == runs.0.len()
         {
             triangles += 1;
             // A translucent layer's triangle of the water plane, as the general path takes it below.
@@ -2029,6 +2099,36 @@ pub(crate) fn build(prims: &[(usize, EePrim)], transfers: &[crate::mobies::Trans
                 water_verts.extend(w.iter().zip(p.verts.iter()).map(|(v, g)| ObjVertex { f: op.of(g), ..*v }));
             }
             runs.grow(r, w);
+            // The fast lane: the primitives after it that take this path too (the sea's and the river's strips, a few hundred in a
+            // row), read here one after another instead of each through `items` and `prims` (a fifth of the render thread on
+            // Marcadia with the Steam Deck player's settings). It stops at the first that would not, and at one `items` would give
+            // something else before or leave out (`due`), which the loop then takes as it took every primitive before. A frame's
+            // primitive that `items` gives is never a line (a line's pieces are made, not the frame's, and never take this path),
+            // so `prims` gives it as it is, and nothing waits in `waiting` behind it.
+            let first = &prims_all[f.index].1;
+            let mut j = i + 1;
+            while let Some((at_j, q)) = prims_all.get(j)
+                && !due[j]
+                && *at_j == f.at
+                && rows[j] == f.row
+                && (std::sync::Arc::ptr_eq(&first.st, &q.st) || same_gs(first, q))
+                && let Some(Pre { screen: false, flat: false, world: Some((w, size)), .. }) = pre[j].as_ref()
+                && *size == f.size
+                && in_pass.map(|(k, _, _)| k) == water.and_then(|_| pass_of[j])
+            {
+                triangles += 1;
+                if let (Some(_), Some((_, plane))) = (in_pass, water)
+                    && f.main
+                    && let Some(op) = crate::reflections::opacity(q)
+                    && plane.holds([w[0].pos, w[1].pos, w[2].pos])
+                {
+                    water_verts.extend(w.iter().zip(q.verts.iter()).map(|(v, g)| ObjVertex { f: op.of(g), ..*v }));
+                }
+                runs.grow(r, w);
+                last_at.set(*at_j);
+                j += 1;
+            }
+            own.set(j);
             continue;
         }
         fast = None;
@@ -2183,13 +2283,44 @@ pub(crate) fn build(prims: &[(usize, EePrim)], transfers: &[crate::mobies::Trans
                             && prev[1].pos == tri[0].pos && prev[4].pos == tri[2].pos
                             && prev[1].st == tri[0].st && prev[4].st == tri[2].st
                     };
-                    match last {
-                        Some((_, Raw::Draw(d, s, sc, fl, tg, sn, sr, dd))) if *s == set && *sc == screen && *fl == flat && *tg == target && *sn == snap && *sr == scissor && *dd == dst_only && (snap != Some(target) || continues_blit(d)) => match d.last_mut() {
-                            Some((k, r)) if *k == key => runs.grow(r, tri),
-                            _ => d.push((key, runs.run(tri))),
-                        },
-                        _ => raw.push((at, Raw::Draw(vec![(key, runs.run(tri))], set, screen, flat, target, snap, scissor, dst_only))),
-                    }
+                    let step = match last {
+                        Some((_, Raw::Draw(d, s, sc, fl, tg, sn, sr, dd))) if *s == set && *sc == screen && *fl == flat && *tg == target && *sn == snap && *sr == scissor && *dd == dst_only && (snap != Some(target) || continues_blit(d)) => {
+                            match d.last_mut() {
+                                Some((k, r)) if *k == key && r.end as usize == runs.0.len() => runs.grow(r, tri),
+                                _ => d.push((key, runs.run(tri))),
+                            }
+                            raw.len() - 1
+                        }
+                        _ => {
+                            // A world triangle into the main picture joins the step of its kind a few world steps back (`merge`).
+                            let plain = |r: &Raw| matches!(r, Raw::Draw(_, _, false, false, t, None, _, false) if *t == MAIN);
+                            let into = (merge && !screen && !flat && target == MAIN && snap.is_none() && !dst_only)
+                                .then(|| {
+                                    raw.iter()
+                                        .enumerate()
+                                        .rev()
+                                        .take(MERGE_BACK)
+                                        .take_while(|(_, (a, r))| *a == at && plain(r))
+                                        .find(|(_, (_, r))| matches!(r, Raw::Draw(_, s, _, _, _, _, sr, _) if *s == set && *sr == scissor))
+                                        .map(|(j, _)| j)
+                                })
+                                .flatten();
+                            match into {
+                                Some(j) => {
+                                    let Some((_, Raw::Draw(d, ..))) = raw.get_mut(j) else { unreachable!("a draw step was found there") };
+                                    d.push((key, runs.run(tri)));
+                                    if merged.last() != Some(&j) {
+                                        merged.push(j);
+                                    }
+                                    j
+                                }
+                                None => {
+                                    raw.push((at, Raw::Draw(vec![(key, runs.run(tri))], set, screen, flat, target, snap, scissor, dst_only)));
+                                    raw.len() - 1
+                                }
+                            }
+                        }
+                    };
                     if let Some(i) = index
                         && !swapped
                         && !screen
@@ -2205,7 +2336,7 @@ pub(crate) fn build(prims: &[(usize, EePrim)], transfers: &[crate::mobies::Trans
                             _ => unreachable!("the state was made above"),
                         };
                         if st.map.is_none() {
-                            fast = Some(Fast { index: i, at, row: wide_row, key, size: st.size, main: target == MAIN });
+                            fast = Some(Fast { index: i, at, row: wide_row, key, size: st.size, main: target == MAIN, step });
                         }
                     }
                 }
@@ -2220,6 +2351,7 @@ pub(crate) fn build(prims: &[(usize, EePrim)], transfers: &[crate::mobies::Trans
     {
         raw.push((pat, Raw::Reflect(start..water_verts.len() as u32)));
     }
+    let read = began.elapsed().as_secs_f64() * 1000.0;
     // The shadow faces' counting lists after the rest.
     let mut vertices = runs.0;
     // Each GS-blend draw's reach (`Step::Draw::reach`), from the draws' vertices before the counting lists go after them.
@@ -2236,20 +2368,37 @@ pub(crate) fn build(prims: &[(usize, EePrim)], transfers: &[crate::mobies::Trans
         vertices.extend(v);
         first..vertices.len() as u32
     };
+    merged.sort_unstable();
+    merged.dedup();
+    let mut indices = Vec::new();
     let steps = raw
         .into_iter()
         .zip(reaches)
-        .map(|((at, r), reach)| {
+        .enumerate()
+        .map(|(n, ((at, r), reach))| {
             (
                 at,
                 match r {
+                    // A merged step: its runs' vertices listed in order, a draw for each run of one key.
+                    Raw::Draw(d, set, screen, flat, target, snap, scissor, _) if merged.binary_search(&n).is_ok() => {
+                        let mut draws: Vec<Draw> = Vec::new();
+                        for (key, r) in d {
+                            let first = indices.len() as u32;
+                            indices.extend(r.clone());
+                            match draws.last_mut() {
+                                Some(dr) if dr.key == key => dr.count += r.end - r.start,
+                                _ => draws.push(Draw { key, first, count: r.end - r.start }),
+                            }
+                        }
+                        Step::Draw { draws, set, screen, flat, target, snap, scissor, reach, indexed: true }
+                    }
                     Raw::Zero(r) => Step::Zero(r),
                     Raw::Count(u, d) => {
                         let u = put(u);
                         Step::Count(u, put(d))
                     }
                     Raw::Darken(r, f) => Step::Darken(r, f),
-                    Raw::Draw(d, set, screen, flat, target, snap, scissor, _) => Step::Draw { draws: d.into_iter().map(|(key, r)| Draw { key, first: r.start, count: r.end - r.start }).collect(), set, screen, flat, target, snap, scissor, reach },
+                    Raw::Draw(d, set, screen, flat, target, snap, scissor, _) => Step::Draw { draws: d.into_iter().map(|(key, r)| Draw { key, first: r.start, count: r.end - r.start }).collect(), set, screen, flat, target, snap, scissor, reach, indexed: false },
                     Raw::Reflect(r) => Step::Reflect(r),
                     Raw::DepthAlpha(d) => Step::DepthAlpha(d),
                 },
@@ -2257,7 +2406,7 @@ pub(crate) fn build(prims: &[(usize, EePrim)], transfers: &[crate::mobies::Trans
         })
         .collect();
     tex.pre = pre;
-    EeDraw { steps, vertices, faces, triangles, skipped, display, water: water_verts }
+    EeDraw { steps, vertices, faces, triangles, skipped, display, water: water_verts, indices, times: [prepared, read - prepared, began.elapsed().as_secs_f64() * 1000.0 - read] }
 }
 
 /// `Step::Draw::reach`: the pixels of a picture of `size` that the triangles of `draws` (in `vertices`) can draw, as their vertex

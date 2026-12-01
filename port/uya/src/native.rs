@@ -155,6 +155,22 @@ fn camera(ram: &[u8], level: u32, g: &Globals) -> Result<Camera, String> {
     Ok(Camera { eye, forward, up, tan, k })
 }
 
+/// The terrain the level draws this frame (`Draw::terrain`): a front end screen's when the level's terrain is the screen's layout
+/// block, else the core's (`chunk` 0) or level chunk `chunk`'s. A level shows a screen while the next level loads by loading it
+/// into its level buffer and pointing its terrain at the block: the core's base word (`MobyGlobals::core`) then names a copy of
+/// the screen, whose header RAM keeps as the screen unpacks, and the word after it (the terrain's address) names the block in it
+/// (level 8 in the trip to its sewers: 0x7F8000 and 0x800F40 at 0x1E89D8 and 0x1E89DC, `uyafmt::frontwad::ScreenTerrain`).
+fn terrain_shown(ram: &[u8], g: &Globals, chunk: u32, screens: &[ScreenAt]) -> u32 {
+    let word = |a: u32| u32::from_le_bytes(ram[a as usize..a as usize + 4].try_into().expect("4 bytes"));
+    let (base, at) = (word(g.mobies.core), word(g.mobies.core + 4));
+    let shown = screens.iter().find(|s| at == base.wrapping_add(s.layout) && ram.get(base as usize..base as usize + s.header.len()) == Some(&s.header[..]));
+    match shown {
+        Some(s) => s.terrain,
+        None if chunk == 0 => 0,
+        None => 1 + chunk,
+    }
+}
+
 /// The view of level `level` before its code sets the camera (the fade in after its load: eye, forward and up still zero), for a
 /// frame that draws no world (`Native::render`): the EE's screen primitives need only the view's shape, its tangents, which the
 /// game sets with the screen; the eye at the origin looking along +x with +z up. A level whose code has set no view yet (its
@@ -296,6 +312,8 @@ struct FrameSet {
     moby_lit: Stream,
     moby_lights: Stream,
     ee: Stream,
+    /// The EE's merged steps' index list (`eedraw::EeDraw::indices`).
+    ee_indices: Stream,
     fx: Stream,
     /// The effects' vertices' places the frame before (`effects::Effects::frame`'s `prev`) and their lighting words, none
     /// (vertex buffers 1 and 2 of `objects`' `vs_moby`, which draws them).
@@ -405,7 +423,8 @@ pub(crate) struct MatU {
 type Key = (u32, bool, bool, u32, u32);
 
 /// One run of strips of a chunk under one GS register setting: `first` and `count` index the scene's index buffer. `terrain` is
-/// 0 for the core's terrain and 1 + N for level chunk N's; `chunk` indexes the scene's visibility over all of them.
+/// 0 for the core's terrain, 1 + N for level chunk N's and `SCREEN_TERRAIN` + N for front end screen N's; `chunk` indexes the
+/// scene's visibility over all of them.
 struct Draw {
     terrain: u32,
     chunk: u32,
@@ -447,6 +466,17 @@ impl Scene {
     }
 }
 
+/// The terrain number of front end screen 0's terrain (`Draw::terrain`); screen N's is this plus N.
+const SCREEN_TERRAIN: u32 = 0x100;
+
+/// A front end screen's terrain in a level's scene (`uyafmt::frontwad::ScreenTerrain`): its terrain number (`Draw::terrain`), and
+/// how a frame knows the level draws it (`terrain_shown`): the screen's header as it unpacks and its layout block's offset.
+struct ScreenAt {
+    terrain: u32,
+    header: Vec<u8>,
+    layout: u32,
+}
+
 /// One level's scene from `uyafmt`: the terrain as triangles (from the strips of each chunk's near level) in chunk and strip
 /// order, each chunk's visibility mask and zone, the GS register settings, the terrain textures with their mip levels, the sky
 /// and what the object layers need.
@@ -473,6 +503,10 @@ pub struct Scene {
     /// The light pass's inputs of each of `vertices` and the level's light sets (`lighting.rs`).
     lit: Vec<crate::lighting::LitVertex>,
     light_sets: crate::lighting::Sets,
+    /// The front end screens' terrains among `draws` (`SCREEN_TERRAIN`).
+    screens: Vec<ScreenAt>,
+    /// How many of `vertices` are the level's own (the core's and the level chunks'), the screens' after them.
+    level_vertices: usize,
 }
 
 /// TEST_1 AREF before the terrain (0x5360B): a pixel whose alpha is below it passes the alpha test only for its colour.
@@ -502,20 +536,46 @@ impl Scene {
         let mut lit = Vec::new();
         let ties = (std::mem::take(&mut core.ties), std::mem::take(&mut core.tie_textures), std::mem::take(&mut core.tie_classes));
         // The moby textures, then the special ones of the setup numbers -2 and -3 (`Core::special_textures`) and -1: the 8 x 8
-        // PSMCT32 texture at GS block 0x3FFB, which holds zeros (black, alpha 0: the GS memory at Veldin field 2400), at the end.
+        // PSMCT32 texture at GS block 0x3FFB, at the end. The boot front end loads it once, before any level (FE100 0x39867C:
+        // func_0038CEA0 fills 0x100 bytes at 0x227740 with 0x80808080, func_0012C9A0 and func_0012CCC8 load them at DBP 0x3FFB,
+        // DBW 1, PSMCT32, 8 x 8; no other program loads an image there), so every texel is 128, 128, 128, 128: MODULATE gives the
+        // vertex's own colour and alpha. Clank's antenna stalk in the cutscenes (SCENE class 0 mesh 40 on Veldin) draws with it;
+        // read as zeros (GS memory of an emulated run that started at Veldin, past the front end) it was transparent and only the
+        // bulb showed (public issue #17).
         let mut moby_textures = std::mem::take(&mut core.moby_textures);
         let specials = moby_textures.len() as u32;
         let [s2, s3] = std::mem::replace(&mut core.special_textures, [uyafmt::core::Texture { width: 0, height: 0, levels: Vec::new(), gs: None }, uyafmt::core::Texture { width: 0, height: 0, levels: Vec::new(), gs: None }]);
-        moby_textures.extend([s2, s3, uyafmt::core::Texture { width: 8, height: 8, levels: vec![vec![[0; 4]; 64]], gs: None }]);
+        moby_textures.extend([s2, s3, uyafmt::core::Texture { width: 8, height: 8, levels: vec![vec![[0x80; 4]; 64]], gs: None }]);
         let mobies = (std::mem::take(&mut core.mobys), std::mem::take(&mut core.moby_classes), moby_textures, specials);
         let shrubs = Some((std::mem::take(&mut core.shrubs), std::mem::take(&mut core.shrub_textures), std::mem::take(&mut core.shrub_classes), gameplay));
         let (mut vertices, mut indices, mut draws) = (Vec::new(), Vec::new(), Vec::<Draw>::new());
         let mut keys: Vec<Key> = Vec::new();
         let mut key_of: HashMap<Key, u32> = HashMap::new();
         let mut visibility = Vec::new();
-        let terrains = std::iter::once((0u32, &core.terrain)).chain(data.chunk_terrains.iter().enumerate().filter_map(|(n, t)| t.as_ref().map(|t| (1 + n as u32, t))));
+        // The front end screens' terrains (`uyafmt::frontwad::screen_terrain`: screen 0's sea floor, the only one), after the
+        // level's own, their textures after the level's: a level that shows a screen while the next level loads draws the
+        // screen's layout block as its terrain (`terrain_shown`; public issue #18, the submarine between Aquatos's base
+        // and its sewers showed no floor: level 8's own terrain was drawn, none of it under that camera).
+        let mut textures = std::mem::take(&mut core.terrain_textures);
+        let mut screen_terrains = Vec::new();
+        let mut screens = Vec::new();
+        for n in 0..uyafmt::frontwad::SCREENS {
+            if let Some(uyafmt::frontwad::ScreenTerrain { header, layout, terrain: tr, textures: mut tx }) = uyafmt::frontwad::screen_terrain(iso, n)? {
+                let terrain = SCREEN_TERRAIN + n as u32;
+                screen_terrains.push((terrain, textures.len() as u32, tr));
+                textures.append(&mut tx);
+                screens.push(ScreenAt { terrain, header, layout: layout as u32 });
+            }
+        }
+        let terrains = std::iter::once((0u32, &core.terrain, 0u32))
+            .chain(data.chunk_terrains.iter().enumerate().filter_map(|(n, t)| t.as_ref().map(|t| (1 + n as u32, t, 0))))
+            .chain(screen_terrains.iter().map(|(k, at, t)| (*k, t, *at)));
         let mut sizes = Vec::new();
-        for (terrain, tr) in terrains {
+        let mut level_vertices = 0;
+        for (terrain, tr, first_texture) in terrains {
+            if terrain >= SCREEN_TERRAIN && level_vertices == 0 {
+                level_vertices = vertices.len();
+            }
             let (first_index, first_chunk) = (indices.len(), visibility.len());
             for c in tr.chunks.iter() {
                 let k = visibility.len();
@@ -529,7 +589,7 @@ impl Scene {
                 // The near level: every vertex at its own position (no morph), the strips as the GS draws them.
                 for s in &c.lods[2].strips {
                     let m = &c.materials[s.material];
-                    let key = (m.texture, m.clamp[0], m.clamp[1], m.mmin, m.k.to_bits());
+                    let key = (first_texture + m.texture, m.clamp[0], m.clamp[1], m.mmin, m.k.to_bits());
                     let id = *key_of.entry(key).or_insert_with(|| {
                         keys.push(key);
                         keys.len() as u32 - 1
@@ -547,13 +607,39 @@ impl Scene {
                     d.count = indices.len() as u32 - d.first;
                 }
             }
-            sizes.push(format!("{} {} chunks {} triangles", if terrain == 0 { "core".to_string() } else { format!("level chunk {}", terrain - 1) }, visibility.len() - first_chunk, (indices.len() - first_index) / 3));
+            let name = match terrain {
+                0 => "core".to_string(),
+                t if t >= SCREEN_TERRAIN => format!("front end screen {}", t - SCREEN_TERRAIN),
+                t => format!("level chunk {}", t - 1),
+            };
+            sizes.push(format!("{name} {} chunks {} triangles", visibility.len() - first_chunk, (indices.len() - first_index) / 3));
         }
+        if screens.is_empty() {
+            level_vertices = vertices.len();
+        }
+        // The draws material by material within each terrain (chunk order kept within a material), their indices laid out in
+        // that order: a material's draws in chunks that follow one another are one draw where they are visible together
+        // (`terrain_record`). Drawn chunk by chunk, Florana's terrain was 2,346 draws a frame, each its group and pipeline set
+        // again, every one replayed into the frame's commands from its bundle; the order differs only where translucent terrain
+        // of two materials overlaps.
+        let mut order: Vec<usize> = (0..draws.len()).collect();
+        order.sort_by_key(|&i| (draws[i].terrain, draws[i].key, draws[i].chunk));
+        let mut laid = Vec::with_capacity(indices.len());
+        let draws: Vec<Draw> = order
+            .iter()
+            .map(|&i| {
+                let d = &draws[i];
+                let first = laid.len() as u32;
+                laid.extend_from_slice(&indices[d.first as usize..(d.first + d.count) as usize]);
+                Draw { first, ..*d }
+            })
+            .collect();
+        let indices = laid;
         let effect_textures = std::mem::take(&mut core.effect_textures);
         let quad_textures = (std::mem::take(&mut core.quad_textures), core.quad_region);
         let hud = data.hud.ok_or_else(|| format!("native: level {level}: no HUD"))?;
         let gs_ram = data.gs_ram.ok_or_else(|| format!("native: level {level}: no GS RAM image"))?;
-        let s = Scene { vertices, indices, draws, keys, visibility, textures: core.terrain_textures, sky: core.sky, shrubs, ties, mobies, effect_textures, quad_textures, hud, gs_ram, lit, light_sets };
+        let s = Scene { vertices, indices, draws, keys, visibility, textures, sky: core.sky, shrubs, ties, mobies, effect_textures, quad_textures, hud, gs_ram, lit, light_sets, screens, level_vertices };
         println!(
             "native: level {level}: terrains {}, {} draws, {} GS settings, {} terrain textures, {:.1}s",
             sizes.join(", "),
@@ -848,6 +934,8 @@ struct Gpu {
     visibility: std::sync::Arc<Vec<(u8, u8)>>,
     /// The terrain's bundles each frame set last recorded (`terrain_pass`), shared with the terrain's thread.
     terrain_cache: TerrainCache,
+    /// The front end screens' terrains among `draws` (`terrain_shown`).
+    screens: Vec<ScreenAt>,
     /// The sky the game's pointer names (`Native::render`): its address and header, from which it was made.
     sky: Option<(u32, [u8; 0x40], std::sync::Arc<crate::sky::SkyGpu>)>,
     shrubs: Option<std::sync::Arc<crate::objects::Shrubs>>,
@@ -1164,7 +1252,8 @@ impl Native {
         let rays = if self.rt.is_some() { wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::STORAGE } else { wgpu::BufferUsages::empty() };
         let vertices = d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("terrain vertices"), contents: bytemuck::cast_slice(&s.vertices), usage: wgpu::BufferUsages::VERTEX | rays });
         let lit = std::sync::Arc::new(self.lighting.terrain(d, &s.lit, &s.light_sets));
-        let key = crate::shadows::key_light(&s.lit, &s.light_sets);
+        // The level's own vertices name its key light; a front end screen's are unlit (`uyafmt::terrain::Colours::Baked`).
+        let key = crate::shadows::key_light(&s.lit[..s.level_vertices], &s.light_sets);
         let shadows = std::sync::Mutex::new(crate::shadows::LevelShadows::new(key));
         let rt = std::sync::Mutex::new(crate::raytrace::LevelRt::new(key));
         let indices = d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("terrain indices"), contents: bytemuck::cast_slice(&s.indices), usage: wgpu::BufferUsages::INDEX | rays });
@@ -1320,7 +1409,7 @@ impl Native {
                 println!("native: level {level}: a texture with no pack name: {e}");
             }
         }
-        self.level = Some((level, Gpu { vertices, indices, keys: std::sync::Arc::new(keys), draws: std::sync::Arc::new(s.draws), visibility: std::sync::Arc::new(s.visibility), terrain_cache: Default::default(), sky: None, shrubs, ties, mobies, effects, ee_textures, sun, lit, shadows, rt, rt_views }));
+        self.level = Some((level, Gpu { vertices, indices, keys: std::sync::Arc::new(keys), draws: std::sync::Arc::new(s.draws), visibility: std::sync::Arc::new(s.visibility), terrain_cache: Default::default(), screens: s.screens, sky: None, shrubs, ties, mobies, effects, ee_textures, sun, lit, shadows, rt, rt_views }));
         Ok(())
     }
 
@@ -1600,7 +1689,7 @@ impl Native {
         // threads of their own beside the moby walk and the rest of the frame (recording ten thousand draws a frame was a third of
         // the frame on level 2). The frame executes them after the picture's clear in the game's order, each only when its
         // layer's programs ran this frame (a layer that did not run is dropped, its error with it).
-        let terrain = if chunk == 0 { 0 } else { 1 + chunk };
+        let terrain = terrain_shown(ram, &g, chunk, &self.level.as_ref().expect("loaded above").1.screens);
         // The sky the game draws: the one its pointer names (func_L01_00422698 points it at a sky as it relocates it in RAM;
         // func_L01_004A46C8 draws from it each frame), made again when it names another. A level's own sky, and the next level's
         // while the level before still draws its frames under the fade (Veldin to level 27 by the game's own level change: from
@@ -1651,13 +1740,14 @@ impl Native {
         let shrub_room = std::mem::take(&mut self.shrub_spare);
         let result = pool.scope(|s| {
             let device_w = device.clone();
-            let terrain_part = s.spawn(move || -> Result<(Option<Static>, Option<Static>, Static, usize, f64), String> {
+            // The static world's passes run below the normal priority (`PoolScope::spawn_behind`): the frame takes them at its end.
+            let terrain_part = s.spawn_behind(move || -> Result<(Option<Static>, Option<Static>, Static, usize, f64), String> {
                 let t = std::time::Instant::now();
                 let (cover, sky, b, chunks) = terrain_pass(&device_w, pic_ref, &scene, terrain, zones, set)?;
                 Ok((cover, sky, b, chunks, t.elapsed().as_secs_f64() * 1000.0))
             });
             let device_t = device.clone();
-            let ties_part = s.spawn(move || -> Result<Option<TiePart>, String> {
+            let ties_part = s.spawn_behind(move || -> Result<Option<TiePart>, String> {
                 let Some(ti) = &ties else { return Ok(None) };
                 let t = std::time::Instant::now();
                 let td = crate::tievu::tie_draws(jobs)?;
@@ -1706,7 +1796,7 @@ impl Native {
                     let build = &build;
                     let mut work = ranges.into_iter().zip(rooms);
                     let (first, first_bufs) = work.next().expect("a range at least");
-                    let others: Vec<_> = work.map(|(r, b)| s2.spawn(move || build(r, b))).collect();
+                    let others: Vec<_> = work.map(|(r, b)| s2.spawn_behind(move || build(r, b))).collect();
                     let mut out = vec![build(first, first_bufs)?];
                     for h in others {
                         out.push(h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))?);
@@ -1726,7 +1816,7 @@ impl Native {
                 }
                 Ok(Some(TiePart { counts, bundles, programs, stages: [ranges_ms, draws as f64, vertices as f64], stats, upload, record, all: t.elapsed().as_secs_f64() * 1000.0, rooms }))
             });
-            let shrubs_part = s.spawn(move || -> Result<Option<ShrubPart>, String> {
+            let shrubs_part = s.spawn_behind(move || -> Result<Option<ShrubPart>, String> {
                 let Some(sh) = &shrubs else { return Ok(None) };
                 let t = std::time::Instant::now();
                 // The drawn instances, in the game's order, as runs of the level's built shrubs (`Shrubs::frame`).
@@ -1795,7 +1885,7 @@ impl Native {
                         });
                         let bundles = pool.scope(|s2| -> Result<Vec<Static>, String> {
                             let record = &record;
-                            let others: Vec<_> = runs[1..].iter().enumerate().map(|(k, &run)| s2.spawn(move || record(k + 1, run))).collect();
+                            let others: Vec<_> = runs[1..].iter().enumerate().map(|(k, &run)| s2.spawn_behind(move || record(k + 1, run))).collect();
                             let mut out = vec![record(0, runs[0])?];
                             for h in others {
                                 out.push(h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))?);
@@ -1872,7 +1962,7 @@ impl Native {
         std::mem::swap(&mut self.gsm, &mut tex.gsm);
         tex.frame = walk.bytes;
         tex.prompts.look = self.prompts.clone();
-        let mut drawn = crate::eedraw::build(&walk.ee, &walk.transfers, &proj, &cam, tex, 0, ram, &self.boot, &self.device, &self.queue, &self.mat_layout, std::mem::take(&mut self.ee_vert_spare), None, Vec::new());
+        let mut drawn = crate::eedraw::build(&walk.ee, &walk.transfers, &proj, &cam, tex, 0, ram, &self.boot, &self.device, &self.queue, &self.mat_layout, std::mem::take(&mut self.ee_vert_spare), None, Vec::new(), false);
         std::mem::swap(&mut self.gsm, &mut tex.gsm);
         let tex = self.screen_tex.as_ref().expect("made above");
         let d = &self.device;
@@ -1890,7 +1980,7 @@ impl Native {
         if let Some(vb) = &vb {
             for (_, step) in &drawn.steps {
                 match step {
-                    crate::eedraw::Step::Draw { .. } => ee_draw(d, &self.objects, self.size, tex, &mut rec, vb, step, !self.replays && self.upscaler.is_none())?,
+                    crate::eedraw::Step::Draw { .. } => ee_draw(d, &self.objects, self.size, tex, &mut rec, vb, None, step, !self.replays && self.upscaler.is_none())?,
                     crate::eedraw::Step::Reflect(_) => return Err("native: a water reflection in a frame with no level's world".into()),
                     crate::eedraw::Step::DepthAlpha(da) => rec.outside(depth_alpha(&proj, &cam, da)?),
                     step => {
@@ -2208,7 +2298,10 @@ impl Native {
                     }
                 }
             });
-            let shadows = crate::eedraw::build(&moby_ee, &transfers, proj, &cam, &mut self.level.as_mut().expect("loaded above").1.ee_textures, core_ram, ram, &self.boot, &self.device, &self.queue, &self.mat_layout, std::mem::take(&mut self.ee_vert_spare), plane.map(|p| (&passes[..], p)), std::mem::take(&mut self.water_spare));
+            // The EE's world triangles merged into fewer steps (`eedraw::build`), but where the ray-traced lighting or reflections
+            // read the steps' vertex ranges as their layers (`raytrace::EeIn`).
+            let merge = crate::enhance::rt_lighting() == 0 && crate::enhance::rt_reflections() == 0;
+            let shadows = crate::eedraw::build(&moby_ee, &transfers, proj, &cam, &mut self.level.as_mut().expect("loaded above").1.ee_textures, core_ram, ram, &self.boot, &self.device, &self.queue, &self.mat_layout, std::mem::take(&mut self.ee_vert_spare), plane.map(|p| (&passes[..], p)), std::mem::take(&mut self.water_spare), merge);
             if let Err(p) = writes.join() {
                 std::panic::resume_unwind(p);
             }
@@ -2216,8 +2309,11 @@ impl Native {
         });
         self.ee_spare = moby_ee;
         tm.mark("ee prims");
+        for (what, ms) in ["ee prims: prepare", "ee prims: read", "ee prims: steps"].into_iter().zip(shadows.times) {
+            tm.note(what, ms);
+        }
         let gpu = &self.level.as_ref().expect("loaded above").1;
-        let terrain = if chunk == 0 { 0 } else { 1 + chunk };
+        let terrain = terrain_shown(ram, &g, chunk, &gpu.screens);
         if !gpu.draws.iter().any(|d| d.terrain == terrain) {
             return Err(format!("native: level {level}: level chunk {chunk} is loaded and the scene has no terrain for it"));
         }
@@ -2236,6 +2332,7 @@ impl Native {
         self.moby_spare = moby_objs;
         self.moby_prev_spare = moby_prev;
         let shadow_vb = fs.ee.put(d, &self.queue, "EE steps", bytemuck::cast_slice(&shadows.vertices));
+        let shadow_ib = fs.ee_indices.put(d, &self.queue, "EE merged steps' indices", bytemuck::cast_slice(&shadows.indices));
         self.ee_vert_spare = std::mem::take(&mut shadows.vertices);
         let fx_vb = fs.fx.put(d, &self.queue, "effects", bytemuck::cast_slice(&fx_objs));
         // Where each effect vertex was the frame before, and lighting words of none: the effects are drawn as the mobies are
@@ -2325,10 +2422,12 @@ impl Native {
                     }
                 }
                 let mobies = crate::raytrace::MobiesIn { vertices: &self.moby_spare, now: moby_vb.as_ref(), before: prev_vb.as_ref(), view: &pic.view, runs };
-                // The ray-traced lighting and reflections see the EE's layers too: its triangles drawn into the main frame in the
-                // world (the water, the sea, the slime, its own triangles; not its 2D), then program 6's effects.
+                // The ray-traced lighting and reflections see the EE's layers too when either is HIGH: its triangles drawn into the
+                // main frame in the world (the water, the sea, the slime, its own triangles; not its 2D), then program 6's effects.
+                // At LOW they see none: no structure of the layers is built in the frame (Florana's river, 21,000 triangles, with the
+                // mobies' 0.7 ms of a 1440-line picture on the RTX 5070 Ti) and no ray searches them.
                 let mut layers = crate::raytrace::EeIn { ee: shadow_vb.as_ref(), ee_vertices: self.ee_vert_spare.len() as u32, fx: fx_vb.as_ref(), fx_vertices: fx_objs.len() as u32, runs: Vec::new() };
-                if rt_light > 0 || rt_reflect > 0 {
+                if rt_light >= 2 || rt_reflect >= 2 {
                     for (_, step) in &shadows.steps {
                         if let crate::eedraw::Step::Draw { draws, set, screen: false, flat: false, target: crate::eedraw::MAIN, .. } = step {
                             let materials = gpu.ee_textures.by_aref.get(set).ok_or_else(|| format!("native: EE material set {set} is not made"))?;
@@ -2423,7 +2522,7 @@ impl Native {
             use crate::replay::{Cmd, Enc};
             let tx = &gpu.ee_textures;
             match step {
-                Step::Draw { .. } => ee_draw(&self.device, &self.objects, self.size, tx, rec, vb, step, own_view)?,
+                Step::Draw { .. } => ee_draw(&self.device, &self.objects, self.size, tx, rec, vb, shadow_ib.as_ref(), step, own_view)?,
                 Step::DepthAlpha(da) => rec.outside(depth_alpha(proj, cam, da)?),
                 Step::Reflect(r) => {
                     let (Some(p), Some(wvb), Some(bg)) = (plane, &water_vb, &water_bg) else { return Err("native: water reflected with no reflection made".into()) };
@@ -2776,7 +2875,8 @@ impl Native {
             profiler.flush(d)?;
         }
         if !self.quiet {
-            println!("native: level {level}: level chunk {chunk}: {chunks} terrain chunks pass the zone test, {ties_drawn} ties drawn{}, {shrubs_drawn} shrubs drawn, {mobies_drawn} moby runs drawn{}, {fx_drawn} effects drawn{}, {} EE steps ({} shadow faces, {} triangles){}", [(ties_unsent, "not in the game's tie chain"), (ties_unmatched, "not matching the game's tie runs")].iter().filter(|(n, _)| *n > 0).map(|(n, why)| format!(", {n} {why}")).collect::<String>(), mobies_skipped.iter().map(|(why, n)| format!(", {n} not drawn: {why}")).collect::<String>(), fx_skipped.iter().map(|(why, n)| format!(", {n} not drawn: {why}")).collect::<String>(), shadows.steps.len(), shadows.faces, shadows.triangles, shadows.skipped.iter().map(|(why, n)| format!(", {n} not drawn: {why}")).collect::<String>());
+            let terrain_drawn = if terrain >= SCREEN_TERRAIN { format!("front end screen {}: {chunks} terrain chunks (no zone test)", terrain - SCREEN_TERRAIN) } else { format!("level chunk {chunk}: {chunks} terrain chunks pass the zone test") };
+            println!("native: level {level}: {terrain_drawn}, {ties_drawn} ties drawn{}, {shrubs_drawn} shrubs drawn, {mobies_drawn} moby runs drawn{}, {fx_drawn} effects drawn{}, {} EE steps ({} shadow faces, {} triangles){}", [(ties_unsent, "not in the game's tie chain"), (ties_unmatched, "not matching the game's tie runs")].iter().filter(|(n, _)| *n > 0).map(|(n, why)| format!(", {n} {why}")).collect::<String>(), mobies_skipped.iter().map(|(why, n)| format!(", {n} not drawn: {why}")).collect::<String>(), fx_skipped.iter().map(|(why, n)| format!(", {n} not drawn: {why}")).collect::<String>(), shadows.steps.len(), shadows.faces, shadows.triangles, shadows.skipped.iter().map(|(why, n)| format!(", {n} not drawn: {why}")).collect::<String>());
         }
         // The world back after a pause or a menu (the player on Daxx: "When I click menu and then close it objects dissapear"):
         // what the frames before and after the gap drew, always (`world_back`).
@@ -2823,10 +2923,10 @@ impl Native {
 /// camera, and DLSS does not move it by its jitter), so a GS blend's copy need hold only the step's `reach`, and a step that can
 /// draw no pixel is left out.
 #[allow(clippy::too_many_arguments)]
-fn ee_draw(device: &wgpu::Device, objects: &crate::objects::Pipelines, size: (u32, u32), tx: &crate::eedraw::EeTextures, rec: &mut crate::replay::Rec, vb: &wgpu::Buffer, step: &crate::eedraw::Step, own_view: bool) -> Result<(), String> {
+fn ee_draw(device: &wgpu::Device, objects: &crate::objects::Pipelines, size: (u32, u32), tx: &crate::eedraw::EeTextures, rec: &mut crate::replay::Rec, vb: &wgpu::Buffer, ib: Option<&wgpu::Buffer>, step: &crate::eedraw::Step, own_view: bool) -> Result<(), String> {
     use crate::eedraw::{Step, MAIN};
     use crate::replay::{Cmd, Enc};
-    let Step::Draw { draws, set, screen, flat, target, snap, scissor, reach } = step else { return Err("native: an EE step that is not a draw drawn as one".into()) };
+    let Step::Draw { draws, set, screen, flat, target, snap, scissor, reach, indexed } = step else { return Err("native: an EE step that is not a draw drawn as one".into()) };
     let reach = reach.filter(|_| own_view);
     // No pixel to draw: neither the copy nor the draw (each of Florana's frames had 16 such GS-blend triangles, each copying the
     // whole picture).
@@ -2866,7 +2966,12 @@ fn ee_draw(device: &wgpu::Device, objects: &crate::objects::Pipelines, size: (u3
         });
         rec.set_vertex_buffer(0, vb);
         rec.set_scissor_rect([x0, y0, x1 - x0, y1 - y0])?;
-        objects.draw_in(rec, &tx.by_aref[set], draws, *screen, *flat, dst.as_ref())?;
+        if *indexed {
+            rec.set_index_buffer(ib.ok_or("native: a merged EE step with no index list")?);
+            objects.draw_in_indexed(rec, &tx.by_aref[set], draws, dst.as_ref())?;
+        } else {
+            objects.draw_in(rec, &tx.by_aref[set], draws, *screen, *flat, dst.as_ref())?;
+        }
         rec.set_scissor_rect([0, 0, size.0, size.1])?;
     } else {
         let t = &tx.targets[target];
@@ -3003,6 +3108,49 @@ impl<'env> PoolScope<'env> {
         self.pool.tx.lock().expect("the frame pool's queue").send(task).expect("the frame pool's threads stopped");
         PoolJob { slot }
     }
+
+    /// `spawn` for a job whose result the frame takes only at its end (the static world's passes, recorded beside the frame's own
+    /// work): it runs below the normal priority. The render thread's own work, and the crew's chunks it waits for in it (the
+    /// mobies', the EE's primitives'), go first where the cores are few: the Steam Deck leaves the render thread three cores
+    /// beside the game's, and with the terrain's, the ties' and the shrubs' passes taking them from the frame's start, the
+    /// mobies' and the EE's stages of a frame took 1.0 and 1.8 ms on six logical CPUs of this PC where they take 0.4 and 1.1 on
+    /// all sixteen (Marcadia, a bench of the player's settings, issue #11). Below them, Florana's mobies took 0.7 to 0.85 ms on
+    /// six, where they took 1.3 to 1.6.
+    pub(crate) fn spawn_behind<T: Send + 'env>(&self, f: impl FnOnce() -> T + Send + 'env) -> PoolJob<T> {
+        self.spawn(move || {
+            let _behind = Behind::new();
+            f()
+        })
+    }
+}
+
+/// The current thread below the normal priority while this is held (`PoolScope::spawn_behind`); back at normal after.
+struct Behind;
+
+impl Behind {
+    fn new() -> Behind {
+        // THREAD_PRIORITY_BELOW_NORMAL
+        set_thread_priority(-1);
+        Behind
+    }
+}
+
+impl Drop for Behind {
+    fn drop(&mut self) {
+        // THREAD_PRIORITY_NORMAL
+        set_thread_priority(0);
+    }
+}
+
+fn set_thread_priority(priority: i32) {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> *mut std::ffi::c_void;
+        fn SetThreadPriority(thread: *mut std::ffi::c_void, priority: i32) -> i32;
+    }
+    // SAFETY: a plain Win32 call on the current thread.
+    let set = unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+    assert!(set != 0, "native: SetThreadPriority({priority}) on a frame pool thread failed");
 }
 
 /// A job `PoolScope::spawn` started: its result once it has run.
@@ -3300,10 +3448,16 @@ fn terrain_pass(device: &wgpu::Device, pic: &Picture, scene: &TerrainScene, terr
     let mut visible = Vec::new();
     let mut visible_at = Vec::new();
     for (i, dr) in scene.draws.iter().enumerate().filter(|(_, d)| d.terrain == terrain) {
-        let (mask, zone) = scene.visibility[dr.chunk as usize];
-        let byte = zones.get(zone as usize).ok_or_else(|| format!("native: terrain chunk {} names zone {zone} of the record's 0x80", dr.chunk))?;
-        if mask & byte == 0 {
-            continue;
+        // A front end screen's chunks take no zone test: their +0x3A masks are the disc's zeros in RAM (no level's load makes them
+        // keys), with which a zone test (func_L01_004ADC98's mask AND zone byte) keeps no chunk, and the frame sends them all the
+        // same (level 8's trip to its sewers: 1,319 terrain blocks from the screen's layout block). The front end's own draw of a
+        // layout block (func_003CF418) culls each record only against the view, by its box, as the picture's clipping does.
+        if terrain < SCREEN_TERRAIN {
+            let (mask, zone) = scene.visibility[dr.chunk as usize];
+            let byte = zones.get(zone as usize).ok_or_else(|| format!("native: terrain chunk {} names zone {zone} of the record's 0x80", dr.chunk))?;
+            if mask & byte == 0 {
+                continue;
+            }
         }
         if dr.chunk != last_chunk {
             chunks += 1;
@@ -3403,14 +3557,23 @@ fn terrain_record(device: &wgpu::Device, pic: &Picture, scene: &TerrainScene, vi
         }
         Enc::set_index_buffer(p, &scene.indices);
         let mut b = crate::objects::Bound::default();
-        for dr in visible {
-            let (bg, fails, _) = &scene.keys[dr.key as usize];
+        // A material's visible draws together (`Scene::draws`, laid out material by material): their passing pixels, then their
+        // failing ones; draws whose indices follow one another are one draw (`replay::Rec::draw_indexed`).
+        let mut k = 0;
+        while let Some(first) = visible.get(k) {
+            let run = &visible[k..k + visible[k..].iter().take_while(|d| d.key == first.key).count()];
+            k += run.len();
+            let (bg, fails, _) = &scene.keys[first.key as usize];
             b.group(p, bg);
             b.pipeline(p, &scene.pass);
-            Enc::draw_indexed(p, dr.first..dr.first + dr.count);
+            for dr in run {
+                Enc::draw_indexed(p, dr.first..dr.first + dr.count);
+            }
             if *fails {
                 b.pipeline(p, &scene.fail);
-                Enc::draw_indexed(p, dr.first..dr.first + dr.count);
+                for dr in run {
+                    Enc::draw_indexed(p, dr.first..dr.first + dr.count);
+                }
             }
         }
         Ok(())

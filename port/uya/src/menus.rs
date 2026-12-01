@@ -308,6 +308,12 @@ const FRONT_ENDS: [FrontEnd; 2] = [
 
 const MAIN_MENU: u32 = 0x1DA1C8;
 const OPTIONS: u32 = 0x1DA1E8;
+/// The slot screen's record (NEW GAME's and LOAD GAME's: func_003B8260's, whose update is func_003B7F68), the screen word's value
+/// while the slots show. The memory card message word stays `MC_SLOTS` after the screen is left (Triangle pops to the main menu
+/// and nothing sets the word), so it alone does not say that the slots show: with it, the pictures were drawn over the main menu
+/// after backing out of LOAD GAME (issue 16, a Steam Deck player's v0.3.0 screenshot), and the pointer took the main menu's items
+/// for slots.
+const SLOT_SCREEN: u32 = 0x1DA208;
 const MAIN_INDEX: usize = 0x1D8978;
 const MAIN_X: usize = 0x1D89A8;
 const MAIN_W: usize = 0x1D89A4;
@@ -380,7 +386,7 @@ fn element(ram: &[u8], ui: [u32; 2], id: u32) -> Option<Cell> {
 /// itself, places them (`SLOT_PICTURE`), on the slots' rows as the game places them (`FRONT_SLOTS`: slot 0's centre and the step,
 /// 0.218 and 0.182). The rectangles in shares of the picture (x0, y0, x1, y1), with the picture's index (n - 1).
 pub fn slot_pictures(ram: &[u8]) -> Vec<([f32; 4], usize)> {
-    if !Menus::front_end(ram) || r32(ram, MC_MESSAGE) != MC_SLOTS {
+    if !Menus::slots_showing(ram) {
         return Vec::new();
     }
     let (y0, dy) = (rf(ram, FRONT_SLOTS[2]), rf(ram, FRONT_SLOTS[3]));
@@ -739,6 +745,12 @@ impl Menus {
         Menus::front(ram).is_some_and(|f| r32(ram, f.screen) == MAIN_MENU)
     }
 
+    /// Whether the front end shows its slot screen (NEW GAME's or LOAD GAME's): the screen word is `SLOT_SCREEN` and the card
+    /// message is `MC_SLOTS`.
+    fn slots_showing(ram: &[u8]) -> bool {
+        Menus::front(ram).is_some_and(|f| r32(ram, f.screen) == SLOT_SCREEN) && r32(ram, MC_MESSAGE) == MC_SLOTS
+    }
+
     /// The pointer's highlight: `v` into the cursor word at `a`, with the cursor's sound when the highlight moved.
     fn point(&mut self, ram: &mut [u8], a: usize, v: u32) {
         if r32(ram, a) != v {
@@ -909,7 +921,6 @@ impl Menus {
             }
             return None;
         }
-        let front = Menus::front_end(ram);
         let g = self.globals(ram).copied();
         if g.as_ref().is_some_and(|g| self.vendor(ram, g, p, pad) || self.comics(ram, g, p, pad) || self.rows(ram, g, p, pad)) {
             return None;
@@ -972,7 +983,7 @@ impl Menus {
             return None;
         }
         (self.list, self.list_hover, self.slide) = (Steps::default(), None, None);
-        if front && r32(ram, MC_MESSAGE) == MC_SLOTS {
+        if Menus::slots_showing(ram) {
             // The four slots, each a row across the panel, as a level's (`Screen::Save`); only while a slot is to be chosen (the
             // screen's other states are its confirmations, answered by Cross as they are).
             if r32(ram, FRONT_SLOTS[0]) == 0 {

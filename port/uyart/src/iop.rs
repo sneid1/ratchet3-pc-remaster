@@ -23,14 +23,30 @@ use uyafmt::disc::{Disc, SECTOR};
 pub const IOP_RAM: usize = 2 << 20;
 /// The IOP's SIF command buffer (SIF_REG_SUBADDR).
 pub const CMDBUF: u32 = 0x0001_f000;
-/// The IOP cache server's region (`IOP_CACHE` fno 2): the PS2's own answer, base 0x40000 and 0xc0000 bytes. The game parks
-/// blobs there with SifSetDma and fetches them back: level 28's map art (func_L28_003F5680, 0x41000 bytes after a 0xd680-byte
-/// blob) needs that size; with less the park fails and the pause menu's map is never sent again once other textures overwrite it.
-const CACHE_BASE: u32 = 0x0004_0000;
-const CACHE_SIZE: u32 = 0x000c_0000;
+/// The IOP cache: the game's own module `IOP_stash_daemon` (WAD2 pair 1 entry 8), server 0x11. As it starts it takes one block
+/// of 0x89800 bytes (0x348, sysmem's AllocSysMemory) and lays it out as a 0x64000-byte cache followed by three 0xC800-byte
+/// gadget slots (0x358..0x384); its function 2 answers the block, the cache's size and the first slot (0x470..0x4A8). The game
+/// parks blobs in the cache with SifSetDma and fetches them back (level 28's map art, func_L28_003F5680: 0x41000 bytes), and
+/// sends each gadget's sound bank to a slot, the slot's number times 0xC800 past the third word, which it keeps at EE 0x1D4B38
+/// (func_L01_00429B10); the sound module loads the bank from there (0x59, func_L01_0042A300). The port answered two words, so
+/// the game sent the banks to IOP 0, 0xC800 and 0x19000, and the third slot held the SIF command buffer (`CMDBUF`): the bank
+/// of a gadget preloaded there was loaded with the packet of the very call that loaded it in its bytes 0x6000..0x6040, the
+/// packet's own address (libsif's table entry 0, 0x20153380) putting 0x33, end and repeat, on the flags of a tone's frame. The
+/// Shock Blaster's shot (sound 0, three times its 448-frame tone 0x53F0) then looped its first 155 frames through the packet:
+/// three noise loops a shot that the game, which never lets go of a one-shot, left sounding until the gadget's bank was
+/// unloaded at the next weapon change (RecompLauncher 164242 and 169739: 20 to 45 of a gadget bank's sounds alive when it was;
+/// the plasma whip's sound 3 looped the same way).
+const STASH_BASE: u32 = 0x0004_0000;
+const STASH_CACHE: u32 = 0x0006_4000;
+const GADGET_SLOT: u32 = 0xc800;
+const STASH_SIZE: u32 = STASH_CACHE + 3 * GADGET_SLOT;
 /// The servers' receive buffers (the RPC arguments arrive there): `SERVER_BUF` bytes each from here, up to the heap.
-const SERVER_BUFS: u32 = CACHE_BASE + CACHE_SIZE;
+const SERVER_BUFS: u32 = 0x0010_0000;
 const SERVER_BUF: u32 = 0x8000;
+// What the EE sends to IOP memory goes where this side's answers told it: the command packets to `CMDBUF` (at most 0x70 bytes:
+// sceSifSendCmd, 0x121c38, refuses a bigger one), a call's arguments to its server's buffer, blobs and gadget banks into the IOP
+// cache's block, the rest into sceSifAllocSysMemory's blocks. Those places are apart.
+const _: () = assert!(CMDBUF + 0x70 <= STASH_BASE && STASH_BASE + STASH_SIZE <= SERVER_BUFS);
 /// sceSifAllocSysMemory's blocks, from here to the end of IOP RAM.
 const HEAP_BASE: u32 = 0x0018_0000;
 
@@ -443,9 +459,9 @@ fn serve(c: &mut Cpu, sid: u32, fno: u32, send: &[u8], rsize: usize, recv: u32) 
             }
             r
         }
-        // The IOP cache: 2 its region {base, size}; 1 {IOP address}: rsize bytes of IOP RAM back to the EE (what it parked
-        // there with SifSetDma).
-        (0x11, 2) => reply_words(rsize, &[(0, CACHE_BASE), (1, CACHE_SIZE)]),
+        // The IOP cache (`STASH_BASE`): 2 {its block, the cache's size, the first gadget slot}; 1 {IOP address}: rsize bytes
+        // of IOP RAM back to the EE (what it parked there with SifSetDma).
+        (0x11, 2) => reply_words(rsize, &[(0, STASH_BASE), (1, STASH_CACHE), (2, STASH_BASE + STASH_CACHE)]),
         (0x11, 1) => {
             let a = (w(send, 0) & 0x1f_ffff) as usize;
             c.mach().iop.ram[a..a + rsize].to_vec()

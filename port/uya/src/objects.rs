@@ -684,6 +684,25 @@ pub(crate) enum Blend {
     AddDst,
 }
 
+/// Whether a tie draw's failing pixels are drawn: its settings' failing pixels write something (`Materials::keys`) and no pixel
+/// passes its alpha test (`Materials::never_passes`), so they are all it draws (the see-through surfaces drawn with ATST NEVER).
+/// Where pixels pass, the failing ones are the texels below the reference: drawing them ran a second pass over the draw's whole
+/// area, its pixel program for each pixel, for the soft edges of the leaves' cut-outs, faint over what lies behind, and the
+/// thinnest parts of small far textures (level 33's antennas lose their tips). Without them the ties' pass took 2.54 -> 1.72 ms
+/// on Florana and 1.64 -> 1.24 on Marcadia with the nearest-first order (`Ties::frame`; 5760 lines, the Steam Deck player's
+/// settings, issue #11); distant foliage shows a little more sky through it.
+pub(crate) fn tie_fails(m: &Materials, fails: bool) -> bool {
+    fails && m.never_passes()
+}
+
+/// The depth test of the ties' and the shrubs' failing pixels (AFAIL's draw, which writes no depth): nearer than the depth there,
+/// not nearer or equal as the GS's GEQUAL. Their draw follows the passing pixels' draw of the same triangles, whose passing pixels
+/// wrote their own depth: at those the failing draw ran its pixel program for every pixel and discarded it (`fs_fail`). Tested
+/// nearer, they are rejected before it runs; a failing pixel differs only where another surface lies at exactly its depth. The
+/// ties' pass 2.50 -> 2.14 ms on Florana, 2.54 -> 2.01 on Marcadia (5760 lines, the Steam Deck player's settings, issue #11);
+/// pictures byte-identical.
+pub(crate) const FAIL_DEPTH: wgpu::CompareFunction = wgpu::CompareFunction::Greater;
+
 impl Blend {
     /// The blend of ALPHA_1 fields A, B, C, D and FIX; a combination no texture setting of this game's data uses stops the draw.
     /// `of` for the EE's own primitives: the shader's GS blend (`Gs`) for any other combination and for `Fade` with a FIX over
@@ -924,7 +943,7 @@ impl Pipelines {
                     buffers: &[Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<TieCorner>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &tie_attrs })],
                 },
                 primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
-                depth_stencil: Some(wgpu::DepthStencilState { format: crate::native::DEPTH, depth_write_enabled: Some(depth_write), depth_compare: Some(near), stencil: Default::default(), bias: Default::default() }),
+                depth_stencil: Some(wgpu::DepthStencilState { format: crate::native::DEPTH, depth_write_enabled: Some(depth_write), depth_compare: Some(if entry == "fs_fail" { FAIL_DEPTH } else { near }), stencil: Default::default(), bias: Default::default() }),
                 multisample: Default::default(),
                 fragment: Some(wgpu::FragmentState {
                     module: &module,
@@ -948,7 +967,7 @@ impl Pipelines {
                     buffers: &[Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<ShrubVertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &shrub_attrs })],
                 },
                 primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
-                depth_stencil: Some(wgpu::DepthStencilState { format: crate::native::DEPTH, depth_write_enabled: Some(depth_write), depth_compare: Some(near), stencil: Default::default(), bias: Default::default() }),
+                depth_stencil: Some(wgpu::DepthStencilState { format: crate::native::DEPTH, depth_write_enabled: Some(depth_write), depth_compare: Some(if entry == "fs_fail" { FAIL_DEPTH } else { near }), stencil: Default::default(), bias: Default::default() }),
                 multisample: Default::default(),
                 fragment: Some(wgpu::FragmentState {
                     module: &module,
@@ -1183,6 +1202,11 @@ impl Pipelines {
         self.draw_with(pass, materials, draws, if screen { Kind::Screen } else if flat { Kind::Flat } else { Kind::World }, dst, false)
     }
 
+    /// `draw_in` for a merged step's world draws: `first` and `count` of the index list bound (`eedraw::Step::Draw::indexed`).
+    pub fn draw_in_indexed<'a, E: Enc<'a>>(&'a self, pass: &mut E, materials: &'a Materials, draws: &[Draw], dst: Option<&'a wgpu::BindGroup>) -> Result<(), String> {
+        self.draw_with(pass, materials, draws, Kind::World, dst, true)
+    }
+
     /// The ties' draws (`Ties::frame`, `vs_tie`: ranges of the level's tie corners), each draw's ranges together: every draw's
     /// passing pixels in the game's order, then every draw's failing ones. The GS draws a draw's failing pixels (colour, no
     /// depth) before the next draw's; drawn so here, the pipeline changed twice a draw, and the presenter executes the ties'
@@ -1206,7 +1230,7 @@ impl Pipelines {
         // Each draw's material, looked up once (a missing one is the error where the draw first needs it).
         let found: Vec<Option<(&'a wgpu::BindGroup, bool, usize)>> = draws.iter().map(|dr| {
             let m = &materials[dr.test];
-            m.keys.get(&dr.key).map(|(bg, fails)| (bg, *fails, m.fb_only as usize))
+            m.keys.get(&dr.key).map(|(bg, fails)| (bg, tie_fails(m, *fails), m.fb_only as usize))
         }).collect();
         let entry = |at: usize| -> Result<(&'a wgpu::BindGroup, bool, usize), String> {
             found[at].ok_or("native: a tie texture setting made at load is missing".to_string())
@@ -1301,6 +1325,10 @@ impl Pipelines {
             Kind::Moby => (&self.moby_pass, &self.moby_fail[fb], &self.moby_fail[0], [&self.moby_gs[0], &self.moby_gs[1], &self.moby_gs[2]], &self.moby_half),
         };
         let mut b = Bound::default();
+        // ATST NEVER (`Materials::never_passes`): every pixel fails, so the passing pixels' draws (and AddDst's colour-only first
+        // draw, of passing pixels too) would discard every pixel and are not made. The water's textured layer is drawn so
+        // (Marcadia, Florana: 10,500 triangles a frame drawn twice, the first time for nothing).
+        let passes = !materials.never_passes();
         for dr in draws {
             let (bg, fails) = materials.keys.get(&dr.key).ok_or("native: an object texture setting made at load is missing")?;
             let blend = dr.key.5;
@@ -1308,8 +1336,10 @@ impl Pipelines {
                 let d = dst.ok_or("native: a GS blend drawn without its destination's copy")?;
                 b.group(pass, bg);
                 pass.set_bind_group(2, d);
-                b.pipeline(pass, gs[0]);
-                go(pass, dr);
+                if passes {
+                    b.pipeline(pass, gs[0]);
+                    go(pass, dr);
+                }
                 if *fails {
                     b.pipeline(pass, if materials.fb_only { gs[2] } else { gs[1] });
                     go(pass, dr);
@@ -1321,12 +1351,14 @@ impl Pipelines {
                 pass.set_blend_constant(wgpu::Color { r: f, g: f, b: f, a: f })?;
             }
             b.group(pass, bg);
-            if blend == Blend::AddDst {
-                b.pipeline(pass, half);
+            if passes {
+                if blend == Blend::AddDst {
+                    b.pipeline(pass, half);
+                    go(pass, dr);
+                }
+                b.pipeline(pass, &pipes_pass[blend.index()]);
                 go(pass, dr);
             }
-            b.pipeline(pass, &pipes_pass[blend.index()]);
-            go(pass, dr);
             if *fails {
                 if blend == Blend::AddDst {
                     b.pipeline(pass, &rgb_fail[blend.index()]);
@@ -1656,6 +1688,11 @@ impl Materials {
     /// Whether a pixel failing the alpha test writes nothing (AFAIL KEEP; `raytrace.rs`'s EE layers).
     pub fn keeps(&self) -> bool {
         self.keep
+    }
+
+    /// Whether no pixel passes the alpha test (ATST NEVER, AREF 256): everything the settings draw is failing pixels.
+    pub fn never_passes(&self) -> bool {
+        self.aref == 256
     }
 
     /// What the ray-traced shadows' alpha test reads of setting `key` (made by `get` at load): the texture its bind group samples
@@ -2773,7 +2810,7 @@ impl Ties {
         for (test, m) in materials.iter_mut().enumerate() {
             if let Some(found) = m.batch_inputs.take() {
                 for (key, input) in found {
-                    inputs.push((test, key, input, m.keys[&key].1, m.fb_only));
+                    inputs.push((test, key, input, tie_fails(m, m.keys[&key].1), m.fb_only));
                 }
             }
         }
@@ -3171,7 +3208,20 @@ impl Ties {
         draws.draws.clear();
         draws.ranges.clear();
         draws.base = b0.corners;
+        // The range's instances nearest the camera first (their place, row 3 of the matrix): a tie in front of another then
+        // takes its pixels before the farther one is drawn there, and the GPU's depth test drops the farther one's pixels before
+        // its pixel program runs. The game's own order drew Marcadia's ties 3.5 times a pixel; nearest first, the ties' pass
+        // 2.01 -> 1.42 ms (5760 lines, the Steam Deck player's settings, issue #11), its picture the same. Where see-through
+        // texels lie over a farther tie, which one they blend over can differ (Florana's treetops).
+        room.nearest.clear();
         for i in range.clone() {
+            let m = mats + 64 * i + 48;
+            let d = [rd_f32(ram, m)? - cam.eye[0], rd_f32(ram, m + 4)? - cam.eye[1], rd_f32(ram, m + 8)? - cam.eye[2]];
+            room.nearest.push((d[0] * d[0] + d[1] * d[1] + d[2] * d[2], i));
+        }
+        room.nearest.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        for n in 0..room.nearest.len() {
+            let i = room.nearest[n].1;
             let (c, lod, k, runs) = match instance(i)? {
                 None => continue,
                 Some(Instance::Unsent) => {
@@ -3567,6 +3617,8 @@ pub(crate) struct TieRoom {
     up: Vec<TieCorner>,
     spans: Vec<usize>,
     rebuilt: Vec<usize>,
+    /// The range's instances, nearest the camera first (squared distance, instance: `Ties::frame`).
+    nearest: Vec<(f32, usize)>,
     /// The game's list by instance (`Ties::frame`), the instances it set, `tievu::decide`'s flags and room, and the frame's draws.
     record_of: Vec<Option<usize>>,
     listed: Vec<usize>,

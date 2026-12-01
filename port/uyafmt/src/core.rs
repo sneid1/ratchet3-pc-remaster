@@ -295,7 +295,7 @@ pub fn split(t: &mut Tracker, root: &mut Node, offsets: &[(u64, &'static str)], 
         }
         if kind.starts_with("terrain") {
             let z = zones.take().ok_or("the core index gives two terrains")?;
-            terrain = Some(crate::terrain::terrain(t, root, *o, &core[*o as usize..end as usize], &gameplay.light_sets, z)?);
+            terrain = Some(crate::terrain::terrain(t, root, *o, &core[*o as usize..end as usize], crate::terrain::Colours::Lit(&gameplay.light_sets), z)?);
             continue;
         }
         let piece = &core[*o as usize..end as usize];

@@ -563,17 +563,28 @@ fn zone_key(p: &crate::gameplay::ChunkZone) -> (u8, u8) {
     (1u8 << (p.key & 7), (p.key >> 3) as u8)
 }
 
-/// `sets` are the level's light sets (the gameplay block's), which light the terrain (func_L01_004AEC50); `zones` says which
-/// visibility key each chunk gets.
-pub fn terrain(t: &mut Tracker, parent: &mut Node, at: u64, b: &[u8], sets: &[crate::gameplay::LightSet], zones: ZoneKeys) -> Result<Terrain, String> {
+/// Where a terrain's vertex colours come from.
+/// - `Lit`: the light pass a level's loader runs on its core terrain and level chunks (func_L01_004AEC50, with the level's light
+///   sets, the gameplay block's), which overwrites the colours on the disc;
+/// - `Baked`: the colours on the disc. A front end screen's layout block (screen 0, the submarine between Aquatos's base and its
+///   sewers: `frontwad::screen_terrain`) is the terrain format and a level draws it as its terrain while the screen shows; nothing
+///   lights it (level 8's RAM in the trip holds every colour of the disc's and +0x34 to +0x36 as the disc has them).
+#[derive(Clone, Copy)]
+pub enum Colours<'a> {
+    Lit(&'a [crate::gameplay::LightSet]),
+    Baked,
+}
+
+/// `colours` says how the vertex colours are made; `zones` says which visibility key each chunk gets.
+pub fn terrain(t: &mut Tracker, parent: &mut Node, at: u64, b: &[u8], colours: Colours, zones: ZoneKeys) -> Result<Terrain, String> {
     let mut region = t.region(parent, GT, at, b.len() as u64);
     let place = region.place.clone();
-    let r = terrain_in(t, &mut region, b, sets, zones).map_err(|e| format!("{place}: {e}"));
+    let r = terrain_in(t, &mut region, b, colours, zones).map_err(|e| format!("{place}: {e}"));
     t.close(region);
     r
 }
 
-fn terrain_in(t: &mut Tracker, region: &mut Node, b: &[u8], sets: &[crate::gameplay::LightSet], zones: ZoneKeys) -> Result<Terrain, String> {
+fn terrain_in(t: &mut Tracker, region: &mut Node, b: &[u8], colours_from: Colours, zones: ZoneKeys) -> Result<Terrain, String> {
     let size = b.len();
     let l_head = line(t, GT, "terrain header (64 bytes)", DT, "func_L01_00424DE8 (same in all 34 story levels): +0 the chunk table's offset, +4 the chunk count, +8 an f32 scale, +0xC a count; +0x10 to +0x3F are zero padding");
     let l_table = line(
@@ -748,7 +759,7 @@ fn terrain_in(t: &mut Tracker, region: &mut Node, b: &[u8], sets: &[crate::gamep
                 return Err(format!("chunk {k}: light table: {e}"));
             }
         };
-        out.chunks.push(chunk_data(b, c, base, materials, origin, &entries, sets, keys[k]).map_err(|e| format!("chunk {k} at {:#x}: {e}", c.a))?);
+        out.chunks.push(chunk_data(b, c, base, materials, origin, &entries, colours_from, keys[k]).map_err(|e| format!("chunk {k} at {:#x}: {e}", c.a))?);
         if c.o2c > 0 {
             let mut n = t.child(region, l_sph, (c.a + c.o2e) as u64, 16 * c.o2c as u64);
             n.mark(0, 16 * c.o2c as u64);
@@ -887,7 +898,7 @@ fn hw(vu: &Vu, v: usize, f: usize) -> usize {
 
 /// Chunk `c` as program 1 builds it: every vertex at full detail, the strips of each detail level, the morph and snap lists.
 /// `base` is the VU address of the base UV records.
-fn chunk_data(b: &[u8], c: &Chunk, base: usize, materials: Vec<TerrainMaterial>, origin: [i32; 3], entries: &[LightEntry], sets: &[crate::gameplay::LightSet], visibility: (u8, u8)) -> Result<TerrainChunk, String> {
+fn chunk_data(b: &[u8], c: &Chunk, base: usize, materials: Vec<TerrainMaterial>, origin: [i32; 3], entries: &[LightEntry], colours_from: Colours, visibility: (u8, u8)) -> Result<TerrainChunk, String> {
     let vus = [level_vu(b, c, 0)?, level_vu(b, c, 1)?, level_vu(b, c, 2)?];
     let near = &vus[2];
     // Every level uploads the same block header and GS records.
@@ -930,11 +941,24 @@ fn chunk_data(b: &[u8], c: &Chunk, base: usize, materials: Vec<TerrainMaterial>,
         if (i == 0 && e.at & 1 != 0) || (0..3).any(|k| s16[k].wrapping_add(origin[k]) != raw[k]) {
             return Err(format!("light entry {i}: +0 {:#x} names {s16:?}, position {i} is {raw:?} from the origin {origin:?}", e.at));
         }
-        let (n, col) = light(e, sets).map_err(|m| format!("light entry {i}: {m}"))?;
-        normals.push(n);
-        colours.push(col);
-        let k = |sh: u16| ((e.base >> sh) & 0x1f) as u8 * 8;
-        lights_out.push(TerrainLight { base: [k(0), k(5), k(10), (e.base >> 15) as u8 * 0x80], sets: e.sets });
+        match colours_from {
+            Colours::Lit(sets) => {
+                let (n, col) = light(e, sets).map_err(|m| format!("light entry {i}: {m}"))?;
+                normals.push(n);
+                colours.push(col);
+                let k = |sh: u16| ((e.base >> sh) & 0x1f) as u8 * 8;
+                lights_out.push(TerrainLight { base: [k(0), k(5), k(10), (e.base >> 15) as u8 * 0x80], sets: e.sets });
+            }
+            Colours::Baked => {
+                // Colour i of the disc (+0x1E), which the UNPACK puts beside position i. The light pass's inputs are its own:
+                // no normal and the colour as the base, so that lighting at every pixel (base + each light times the normal's
+                // dot with it) gives that colour.
+                let col: [u8; 4] = b.get(c.a + c.o1e + 4 * i..c.a + c.o1e + 4 * i + 4).ok_or_else(|| format!("colour {i} past the terrain"))?.try_into().expect("4 bytes");
+                normals.push([0.0; 3]);
+                colours.push(col);
+                lights_out.push(TerrainLight { base: col, sets: 0 });
+            }
+        }
     }
     let mut vertices = Vec::with_capacity(rec_end - base);
     for r in base..rec_end {

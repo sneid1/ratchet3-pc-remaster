@@ -747,6 +747,100 @@ fn wad4_screen(t: &mut Tracker, root: &mut Node, at: u64, b: &[u8]) -> Result<()
     Ok(())
 }
 
+/// The front end screens WAD4 pairs 6 to 14 hold (pair 6 + the screen number).
+pub const SCREENS: usize = 9;
+
+/// A front end screen's terrain: its layout block (screen flag 2; only screen 0, the submarine that carries Ratchet between
+/// Aquatos's base and its sewers, has one). The block is the terrain format (`terrain`: every chunk record field as a level's
+/// terrain has it, the light table included, and the same GS register records, whose texture number is the screen's region),
+/// and a level that shows the screen while the next level loads draws it as its own terrain: level 8 loads the screen into its
+/// level buffer (0x7F8000) and points its terrain at the block (the words 0x1E89D8 and 0x1E89DC hold 0x7F8000 and 0x800F40 there,
+/// the base and the terrain address that hold 0x8F8000 twice in play). Nothing lights it (`terrain::Colours::Baked`).
+pub struct ScreenTerrain {
+    /// The screen's header (0xC4 bytes) as the screen unpacks; RAM keeps it as it is (level 8's copy in the trip to level 28 holds
+    /// these bytes at 0x7F8000).
+    pub header: Vec<u8>,
+    /// The layout block's offset in the unpacked screen (the header's +8 base plus +0x18).
+    pub layout: usize,
+    pub terrain: crate::terrain::Terrain,
+    /// The textures of the screen's region table (flag 2: 16-byte records of the core's texture record form, `core::TexRecord`):
+    /// levels 0 and 1 in the screen's pool (the header's +0x5C from the base), the palette and the levels past 1 among the
+    /// screen's GS images (front end func_00399868 sends them to GS memory one after another, each at its data offset from the
+    /// image base, as a level's GS RAM image is laid out: the record's GS block times 0x100 is that offset).
+    pub textures: Vec<crate::core::Texture>,
+}
+
+/// Front end screen `screen`'s terrain (`ScreenTerrain`), None for a screen without a layout block.
+pub fn screen_terrain(iso: &str, screen: usize) -> Result<Option<ScreenTerrain>, String> {
+    if screen >= SCREENS {
+        return Err(format!("front end screen {screen}: there are {SCREENS}"));
+    }
+    let mut disc = Disc::open(iso)?;
+    let tc = crate::toc::read(&mut disc)?;
+    let w4 = tc.wads.get(3).ok_or("the table of contents has no WAD4 header")?;
+    let (sector, sectors) = w4.pairs.get(6 + screen).copied().ok_or_else(|| format!("WAD4 has no pair {}", 6 + screen))?;
+    let d = crate::lz::unpack(&disc.sectors(w4.sector + sector as u64, sectors as u64)?)?.data;
+    if d.len() < 0xc4 {
+        return Err(format!("front end screen {screen} of {:#x} bytes", d.len()));
+    }
+    let w: Vec<usize> = (0..49).map(|k| u32_at(&d, 4 * k).map(|v| v as usize)).collect::<Result<_, _>>()?;
+    let (fl, base) = (w[0], w[2]);
+    if fl & 2 == 0 {
+        return Ok(None);
+    }
+    // The block runs to the next of the second region's sections (`screen_body`'s list).
+    let start = base + w[6];
+    let mut starts = vec![base + w[0x17], base + w[0x19], d.len()];
+    if fl & 1 != 0 {
+        starts.push(base + w[9]);
+    }
+    if fl & 0x10 != 0 {
+        starts.push(base + w[0x18]);
+    }
+    starts.extend((0..8).flat_map(|k| [w[0x1b + k], w[0x27 + k]]).filter(|&o| o != 0).map(|o| base + o));
+    if fl & 4 != 0 {
+        for i in 0..w[10] {
+            let o = u32_at(&d, w[12] + 32 * i)? as usize;
+            if o != 0 {
+                starts.push(base + o);
+            }
+        }
+    }
+    if w[3] < d.len() {
+        starts.push(w[3]);
+    }
+    let end = starts.into_iter().filter(|&s| s > start).min().ok_or_else(|| format!("front end screen {screen}: nothing ends its layout block at {start:#x}"))?;
+    let mut t = Tracker::new();
+    let mut root = t.root("WAD4", &format!("front end screen {screen}"), d.len() as u64, Space::Unpacked);
+    let terrain = crate::terrain::terrain(&mut t, &mut root, start as u64, &d[start..end], crate::terrain::Colours::Baked, crate::terrain::ZoneKeys::Cleared).map_err(|e| format!("front end screen {screen}'s layout block: {e}"))?;
+    // The GS images: a 16 x 16 PSMCT32 palette (format 0), width x height palette indices (0x13); a 16 x 16 PSMCT16 block (2) is
+    // neither, and no texture record names it.
+    let mut images = Vec::new();
+    for i in 0..w[4] {
+        let r = w[5] + 16 * i;
+        let (ty, dim, off) = (u32_at(&d, r)?, u32_at(&d, r + 4)? as usize, u32_at(&d, r + 12)? as usize);
+        match ty {
+            0 => images.push(crate::hud::GsRamImage { offset: off, clut: true, width: 16, height: 16 }),
+            0x13 => images.push(crate::hud::GsRamImage { offset: off, clut: false, width: dim & 0xffff, height: dim >> 16 }),
+            2 => {}
+            _ => return Err(format!("front end screen {screen}: GS image {i} of format {ty:#x}")),
+        }
+    }
+    let gs = d.get(w[1]..base).ok_or_else(|| format!("front end screen {screen}: GS images {:#x} to {base:#x}", w[1]))?;
+    let pool = d.get(base + w[0x17]..).ok_or_else(|| format!("front end screen {screen}: pool at {:#x}", base + w[0x17]))?;
+    let mut textures = Vec::with_capacity(w[7]);
+    for i in 0..w[7] {
+        let r = w[8] + 16 * i;
+        let h = |o: usize| u16_at(&d, r + o);
+        let rec = crate::core::TexRecord { table: 0, offset: u32_at(&d, r)? as u64, width: h(4)? as u64, height: h(6)? as u64, levels: h(8)?, palette: h(0xa)? as i16, mip2: h(0xc)? as i16, mip3: h(0xe)? as i16 };
+        textures.push(crate::core::texture(&rec, pool, &[], gs, &images).map_err(|e| format!("front end screen {screen}'s region {i}: {e}"))?);
+    }
+    if let Some((k, m)) = terrain.chunks.iter().enumerate().flat_map(|(k, c)| c.materials.iter().map(move |m| (k, m))).find(|(_, m)| m.texture as usize >= textures.len()) {
+        return Err(format!("front end screen {screen}: layout record {k} names region {} of {}", m.texture, textures.len()));
+    }
+    Ok(Some(ScreenTerrain { header: d[..0xc4].to_vec(), layout: start, terrain, textures }))
+}
+
 /// A table of `n` records of `size` bytes at `at`, each record's `reads` (offset, length) marked, its `skips` (no reader) skipped
 /// and the rest left unread.
 fn table(t: &mut Tracker, root: &mut Node, line: usize, at: usize, n: usize, size: usize, d: &[u8], reads: &[(usize, usize)], skips: &[(usize, usize)]) -> Result<(), String> {

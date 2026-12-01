@@ -4,14 +4,14 @@
 //!
 //! **Lighting: the light one bounce brings, and the occlusion, traced** (`light`). The game's own lighting stays the base: its
 //! vertex colours and light sets light every surface as before (per vertex or per pixel), and the bounce adds to it.
-//! - From each pixel (half the picture's size; the 2 x 2 pixels' nearest), put back in the world from the depth buffer with its
-//!   normal, `RAYS` rays (low 1, high 2) over the hemisphere, cosine-weighted, each pixel of a 4 x 4 tile taking its own
-//!   sixteenth of the heights above the surface (Hammersley's) at an angle around it of its own, up to `REACH` units. What a ray meets
-//!   gives the light the game drew it with: its texel times its vertex colours (the game's light sets and its baked light: the
-//!   level's sun among them), shaded by the key light's shadow there when the shadows option is on (as the picture's surfaces
-//!   are); the EE's layers it passes (`raytrace::scene`'s `scene_hit`: the water, the sea and the slime over what is behind
-//!   them, the effects' light added) light it as the game draws them, so the sewers' glowing slime lights its walls and the
-//!   walkway over it; a ray meeting nothing brings nothing (the sky's light is in the game's own). The mean is the bounce's
+//! - From each pixel (a quarter of the picture's size, the 4 x 4 pixels' nearest: `SPAN`), put back in the world from the depth
+//!   buffer with its normal, `RAYS` rays (low 1, high 2) over the hemisphere, cosine-weighted, each pixel of a 4 x 4 tile taking
+//!   its own sixteenth of the heights above the surface (Hammersley's) at an angle around it of its own, up to `REACH` units.
+//!   What a ray meets gives the light the game drew it with: its texel times its vertex colours (the game's light sets and its
+//!   baked light: the level's sun among them), on HIGH shaded by the key light's shadow there when the shadows option is on (as
+//!   the picture's surfaces are); with either option at HIGH the EE's layers it passes (`raytrace::scene`'s `scene_hit`: the
+//!   water, the sea and the slime over what is behind them, the effects' light added) light it as the game draws them, so the
+//!   sewers' glowing slime lights its walls and the walkway over it; a ray meeting nothing brings nothing (the sky's light is in the game's own). The mean is the bounce's
 //!   light at the pixel (Lambert: the cosine weighting takes the cosine and the pi). Only a surface occludes, and only one the
 //!   picture draws: a surface the structures hold in front of what the picture shows where the camera sees it (a tie triangle
 //!   the game's own program leaves undrawn this frame as facing away; a tie drawn morphed off its LOD's mesh) is passed
@@ -31,18 +31,20 @@
 //!   rays turned from the last's (`TRACE`'s frame), so the frames kept together average many directions; then each picture
 //!   pixel takes the four nearest, weighed by place, depth and normal.
 //! - Applied over the picture after the static world (every pixel) and after the moby runs (the mobies' pixels, the occluders'
-//!   mask), as the occlusion and the shade are: the pixel + the bounce x the pixel's own surface (its texel, the vertex colours'
-//!   hue: the eye's ray through the pixel meets it in the structures; a pixel whose surface they lack, an effect or a glow,
-//!   takes no bounce; a metal, where the game draws its shine, scatters none: times 1 - the shine; a translucent pixel, glass, takes its share: times
-//!   the surface's alpha, so a glass's sparkle texels are no white dots) x `BOUNCE`, faded by the
-//!   frame's fog, then times 1 - the occlusion. The picture's alpha (the glow's) kept.
+//!   mask), as the occlusion and the shade are: the pixel + the bounce x the pixel's own surface (its texel and the vertex
+//!   colours' hue, from the surface buffers, `surface_buffer.rs`; a pixel they do not cover, an effect or a glow, takes no
+//!   bounce; a metal, where the game draws its shine, scatters none: times 1 - the shine; a translucent pixel, glass, takes its
+//!   share: times the surface's alpha, so a glass's sparkle texels are no white dots) x `BOUNCE`, faded by the frame's fog,
+//!   then times 1 - the occlusion. The picture's alpha (the glow's) kept.
 //!
 //! **Reflections** (`gloss`, `water`).
 //! - Shiny surfaces: where the game draws a shine (a tie packet's second part, its coordinates from the eye's reflection or
-//!   the direction to a light: chrome, polished metal), the picture's pixel (half the picture's size on low, its size on high;
-//!   the eye's ray meets its surface in the structures) reflects the ray about the surface's normal and traces it; what it meets,
-//!   drawn as the game draws it with the EE's layers before it (water, slime, the effects' light) and fogged by the game's fog
-//!   over the whole path, or where it meets nothing the sky the picture
+//!   the direction to a light: chrome, polished metal), the picture's pixel (half the picture's size; on HIGH each of its 2 x 2
+//!   picture pixels in turn over four frames;
+//!   its surface from the surface buffers), where its reflection is not too faint to see (`FAINT`), reflects the ray about the
+//!   surface's normal and traces it; what it meets (on LOW not shaded by the key light), drawn as the game draws it with the
+//!   EE's layers before it (water, slime, the effects' light; with either option at HIGH) and fogged by the game's fog over the
+//!   whole path, or where it meets nothing the sky the picture
 //!   shows that way (nothing where the picture shows none), in the metal's own hue (its texel's), is mixed into the pixel by S
 //!   = the shine there (the material's times the pixel's alpha, which the game's own shine adds by) x the metal's Fresnel term
 //!   for the eye's angle (Schlick, `METAL_F0`) x `GLOSS`: the true reflection takes the place of the game's own shine (a fixed
@@ -64,10 +66,9 @@
 //! reflections of their own: the frame's own picture keeps what it traced (`Traced`, its textures taken from and given back to
 //! `Passes::spare`), and each picture between frames applies it, every pixel taking what the frame traced where the frame's
 //! camera saw the pixel's point (`in_frame`); a point the frame had hidden behind something nearer takes what it traced for the
-//! same surface within 4 half-size pixels (a pan past a trunk showed the door behind it as a lighter patch until then). The
+//! same surface within 8 picture pixels (a pan past a trunk showed the door behind it as a lighter patch until then). The
 //! water's traced reflection is made in every picture, as the screen-space mirror under it is. **What the hardware is asked:**
-//! a pixel's own surface is looked for only within three pixels' width of its depth (`seen`: the ray's interval, so the RT
-//! cores search only the boxes there, not every leaf between the eye and it); a shadow ray stops at the first caster the
+//! a pixel's own surface comes from the surface buffers, never a ray; a shadow ray stops at the first caster the
 //! hardware confirms in the reach's first half (`scene_any`, `RAY_FLAG_TERMINATE_ON_FIRST_HIT`), and only past it is the
 //! nearest one looked for, for the fade. Florana's frame, measured (`UYA_RT_TIMES`): the lighting 4.2 ms to 2.5, the shiny
 //! surfaces 1.5 to 0.5, the shade 0.55 to 0.35, and nothing of the first two in a picture between frames.
@@ -79,6 +80,11 @@ use wgpu::util::DeviceExt;
 /// The bounce's rays a pixel at the option's levels (low, high), how far they reach (world units), and how much of their light the
 /// pixel's surface takes.
 const RAYS: [u32; 2] = [1, 2];
+/// How many of the picture's pixels a side each traced pixel stands for at the option's levels (low, high): a sixteenth of the
+/// picture's pixels traced at both, HIGH with twice LOW's rays. At half the picture's size Florana's rays took 2.2 ms (LOW)
+/// and 4.0 ms (HIGH) of a 1440-line picture on the RTX 5070 Ti; at a quarter the light and shade on its rocks, walls and
+/// doorways look the same, the smoothing's 7 x 7 then 9 x 9 covering twice the picture's pixels.
+const SPAN: [u32; 2] = [4, 4];
 const REACH: f32 = 24.0;
 const BOUNCE: f32 = 1.0;
 /// How near a surface occludes (world units: the contact shade, at `ao::STRENGTH`), how far the wide shade reaches and its
@@ -89,6 +95,10 @@ const WIDE_STRENGTH: f32 = 0.45;
 const MOST_SHADE: f32 = 0.75;
 /// How far a reflected ray reaches (world units).
 const FAR: f32 = 800.0;
+/// The reflection's weight below which a pixel traces no ray, at the option's levels (low, high), fading in to twice it
+/// (`GLOSS_TRACE`): HIGH keeps every reflection over 5 % of the picture, LOW those over 8 % (metals, glossy paint, the game's
+/// chrome, ground at a grazing angle).
+const FAINT: [f32; 2] = [0.08, 0.05];
 /// The reflections' strength on the game's shiny surfaces, and the metal's reflectance looking straight at it.
 const GLOSS: f32 = 1.0;
 const METAL_F0: f32 = 0.8;
@@ -110,7 +120,8 @@ struct U {
     opt: vec4<f32>,
     // The pass's target size; the lighting's occlusion reach and wide shade's reach; the water's height and reach.
     size: vec4<f32>,
-    // The lighting's wide shade's strength (0 with AMBIENT OCCLUSION off) and the most the shades darken together.
+    // The lighting's wide shade's strength (0 with AMBIENT OCCLUSION off), the most the shades darken together, the frames
+    // traced, and how many of the picture's pixels a side a traced pixel stands for (`rtlight::SPAN`).
     opt2: vec4<f32>,
     // The camera the frame's own picture was traced from (`Traced`): right, up, forward, eye, tangents (the picture's own in a
     // frame's own picture).
@@ -174,8 +185,7 @@ fn fogged(c: vec3<f32>, dist: f32) -> vec3<f32> {
 
 "#;
 
-/// What the steps that search the structures share besides `COMMON`: the key light's shade where a ray met a surface, and the
-/// pixel's own surface.
+/// What the steps that search the structures share besides `COMMON`: the key light's shade where a ray met a surface.
 const SCENE_HELP: &str = r#"
 // How much of the key light's light a surface the rays met keeps: its shadow's darkness where something casts on it within the
 // shadows' reach, as the ray-traced shade (`raytrace.rs`) darkens the picture's own; all of it when the shadows option is off.
@@ -198,14 +208,6 @@ fn sun(s: Surface) -> f32 {
     return 1.0 - u.nf.z * (1.0 - lit) * smoothstep(0.0, 0.35, facing);
 }
 
-// The surface the eye's ray through the picture's pixel at world position `p` meets in the structures within three pixels'
-// width of its depth (the hardware searches only the boxes there), else none.
-fn seen(p: vec3<f32>) -> Surface {
-    let dist = length(p - u.eye.xyz);
-    let dir = (p - u.eye.xyz) / dist;
-    let foot = 3.0 * dist * pixel_angle() + 0.02;
-    return scene_surface(u.eye.xyz, dir, max(dist - foot, 0.0), dist + foot, 0.0, pixel_angle());
-}
 "#;
 
 /// The bounce's and the occlusion's rays (`light`): into `gi` (the bounce's light and the occlusion) and `geo` (the normal and
@@ -298,12 +300,13 @@ fn drawn_hit(o: vec3<f32>, d: vec3<f32>, tmax: f32, w0: f32, spread: f32) -> Sur
     if (f32(id.x) >= u.size.x || f32(id.y) >= u.size.y) {
         return;
     }
-    // Of the picture's 2 x 2 pixels, the nearest.
-    let q0 = vec2<i32>(id.xy) * 2;
+    // Of the picture's `span` x `span` pixels (`opt2.w`: 2 on HIGH, 4 on LOW), the nearest.
+    let span = i32(u.opt2.w);
+    let q0 = vec2<i32>(id.xy) * span;
     var q = q0;
     var d = load_d(q0);
-    for (var k = 1; k < 4; k = k + 1) {
-        let c = q0 + vec2<i32>(k & 1, k >> 1);
+    for (var k = 1; k < span * span; k = k + 1) {
+        let c = q0 + vec2<i32>(k % span, k / span);
         let dc = load_d(c);
         if (dc > d) {
             d = dc;
@@ -322,18 +325,22 @@ fn drawn_hit(o: vec3<f32>, d: vec3<f32>, tmax: f32, w0: f32, spread: f32) -> Sur
         textureStore(geo, id.xy, vec4<f32>(0.0));
         return;
     }
-    // The surface's normal from the nearer neighbour on each axis, turned to the eye (as the shade's).
-    let pl = world_at(q - vec2<i32>(1, 0));
-    let pr = world_at(q + vec2<i32>(1, 0));
-    let pu = world_at(q - vec2<i32>(0, 1));
-    let pd = world_at(q + vec2<i32>(0, 1));
-    let dx = select(pr - p, p - pl, length(pl - p) < length(pr - p));
-    let dy = select(pd - p, p - pu, length(pu - p) < length(pd - p));
-    var n = normalize(cross(dx, dy));
-    if (dot(n, u.eye.xyz - p) < 0.0) {
-        n = -n;
+    // The surface buffers' normal where they cover the pixel; else from the nearer neighbour on each axis, turned to the eye.
+    var n: vec3<f32>;
+    if (raster_valid(q, p)) {
+        n = normalize(textureLoad(raster_normal, q, 0).xyz);
+    } else {
+        let pl = world_at(q - vec2<i32>(1, 0));
+        let pr = world_at(q + vec2<i32>(1, 0));
+        let pu = world_at(q - vec2<i32>(0, 1));
+        let pd = world_at(q + vec2<i32>(0, 1));
+        let dx = select(pr - p, p - pl, length(pl - p) < length(pr - p));
+        let dy = select(pd - p, p - pu, length(pu - p) < length(pd - p));
+        n = normalize(cross(dx, dy));
+        if (dot(n, u.eye.xyz - p) < 0.0) {
+            n = -n;
+        }
     }
-    if (raster_valid(q, p)) { n = normalize(textureLoad(raster_normal, q, 0).xyz); }
     let vz = dot(p - u.eye.xyz, u.f.xyz);
     let o = p + n * lift(vz);
     let a = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.x) > 0.9);
@@ -384,7 +391,7 @@ fn drawn_hit(o: vec3<f32>, d: vec3<f32>, tmax: f32, w0: f32, spread: f32) -> Sur
     textureStore(gi, id.xy, finite(vec4<f32>(e / f32(rays), shade)));
     // The ray starts at the nearest full-size pixel, but history reconstructs the half-size texel's centre. Store the depth
     // of that centre on the same surface plane; copying the corner's depth shifts sloping surfaces when reprojected.
-    let centre = world(vec2<f32>(q0) + vec2<f32>(1.0), d) - u.eye.xyz;
+    let centre = world(vec2<f32>(q0) + vec2<f32>(0.5 * u.opt2.w), d) - u.eye.xyz;
     let denom = dot(n, centre);
     let centre_z = select(vz, vz * dot(n, p - u.eye.xyz) / denom, abs(denom) > 1e-5);
     textureStore(geo, id.xy, finite(vec4<f32>(n, centre_z)));
@@ -400,13 +407,35 @@ struct U { size: vec4<f32> };
 @group(0) @binding(2) var geo: texture_2d<f32>;
 @group(0) @binding(3) var out: texture_storage_2d<rgba16float, write>;
 
-@compute @workgroup_size(8, 8) fn denoise(@builtin(global_invocation_id) id: vec3<u32>) {
+// The workgroup's 8 x 8 pixels and every pixel its taps reach (`r` x `step` at most `APRON` beyond them), loaded once: each tap
+// was two texture loads in each of the two loops, 196 a pixel at 7 x 7. A pixel off the picture is held as no data (w 0), which
+// every tap passes over as it passed over a pixel off the picture.
+const APRON: i32 = 4;
+const SIDE: i32 = 16;
+var<workgroup> tile_gi: array<vec4<f32>, 256>;
+var<workgroup> tile_geo: array<vec4<f32>, 256>;
+
+@compute @workgroup_size(8, 8) fn denoise(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(local_invocation_index) li: u32, @builtin(workgroup_id) wg: vec3<u32>) {
     let size = vec2<i32>(u.size.xy);
+    let origin = vec2<i32>(wg.xy) * 8 - vec2<i32>(APRON);
+    for (var k = i32(li); k < SIDE * SIDE; k = k + 64) {
+        let q = origin + vec2<i32>(k % SIDE, k / SIDE);
+        var g = vec4<f32>(0.0);
+        var v = vec4<f32>(0.0);
+        if (q.x >= 0 && q.y >= 0 && q.x < size.x && q.y < size.y) {
+            g = textureLoad(geo, q, 0);
+            v = textureLoad(gi, q, 0);
+        }
+        tile_geo[k] = g;
+        tile_gi[k] = v;
+    }
+    workgroupBarrier();
     let at = vec2<i32>(id.xy);
     if (at.x >= size.x || at.y >= size.y) {
         return;
     }
-    let c = textureLoad(geo, at, 0);
+    let home = vec2<i32>(lid.xy) + vec2<i32>(APRON);
+    let c = tile_geo[home.y * SIDE + home.x];
     if (c.w <= 0.0) {
         textureStore(out, at, vec4<f32>(0.0));
         return;
@@ -420,16 +449,13 @@ struct U { size: vec4<f32> };
     var around_w = 0.0;
     for (var dy = -r; dy <= r; dy = dy + 1) {
         for (var dx = -r; dx <= r; dx = dx + 1) {
-            let q = at + vec2<i32>(dx, dy) * step;
-            if (q.x < 0 || q.y < 0 || q.x >= size.x || q.y >= size.y) {
-                continue;
-            }
-            let s = textureLoad(geo, q, 0);
+            let t = home + vec2<i32>(dx, dy) * step;
+            let s = tile_geo[t.y * SIDE + t.x];
             if (s.w <= 0.0) {
                 continue;
             }
             let w = exp(-f32(dx * dx + dy * dy) / 8.0) * exp(-abs(s.w - c.w) / (0.3 * c.w + 0.05));
-            around = around + textureLoad(gi, q, 0) * w;
+            around = around + tile_gi[t.y * SIDE + t.x] * w;
             around_w = around_w + w;
         }
     }
@@ -439,17 +465,14 @@ struct U { size: vec4<f32> };
     var weight = 0.0;
     for (var dy = -r; dy <= r; dy = dy + 1) {
         for (var dx = -r; dx <= r; dx = dx + 1) {
-            let q = at + vec2<i32>(dx, dy) * step;
-            if (q.x < 0 || q.y < 0 || q.x >= size.x || q.y >= size.y) {
-                continue;
-            }
-            let s = textureLoad(geo, q, 0);
+            let t = home + vec2<i32>(dx, dy) * step;
+            let s = tile_geo[t.y * SIDE + t.x];
             if (s.w <= 0.0) {
                 continue;
             }
             let near = exp(-f32(dx * dx + dy * dy) / 8.0);
             let w = near * (exp(-abs(s.w - c.w) / (0.06 * c.w + 0.05)) * pow(max(dot(s.xyz, c.xyz), 0.0), 4.0) + 0.1 * exp(-abs(s.w - c.w) / (0.3 * c.w + 0.05)));
-            var v = textureLoad(gi, q, 0);
+            var v = tile_gi[t.y * SIDE + t.x];
             v = vec4<f32>(min(v.rgb, most), v.a);
             sum = sum + v * w;
             weight = weight + w;
@@ -478,14 +501,28 @@ const SPREAD: f32 = 1.0;
 @group(0) @binding(5) var out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(6) var raw: texture_2d<f32>;
 
-@compute @workgroup_size(8, 8) fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
+// The workgroup's 8 x 8 pixels and the two about them that the spread's 5 x 5 reaches (clamped to the picture, as each tap
+// was), loaded once: each tap was two texture loads, 50 a pixel.
+const SIDE: i32 = 12;
+var<workgroup> tile_geo: array<vec4<f32>, 144>;
+var<workgroup> tile_raw: array<vec4<f32>, 144>;
+
+@compute @workgroup_size(8, 8) fn temporal(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(local_invocation_index) li: u32, @builtin(workgroup_id) wg: vec3<u32>) {
     let size = vec2<i32>(u.size.xy);
+    let origin = vec2<i32>(wg.xy) * 8 - vec2<i32>(2);
+    for (var k = i32(li); k < SIDE * SIDE; k = k + 64) {
+        let q = clamp(origin + vec2<i32>(k % SIDE, k / SIDE), vec2<i32>(0), size - vec2<i32>(1));
+        tile_geo[k] = textureLoad(cur_geo, q, 0);
+        tile_raw[k] = textureLoad(raw, q, 0);
+    }
+    workgroupBarrier();
     let at = vec2<i32>(id.xy);
     if (at.x >= size.x || at.y >= size.y) {
         return;
     }
+    let home = vec2<i32>(lid.xy) + vec2<i32>(2);
     let c = textureLoad(cur, at, 0);
-    let g = textureLoad(cur_geo, at, 0);
+    let g = tile_geo[home.y * SIDE + home.x];
     if (g.w <= 0.0) {
         textureStore(out, at, finite(c));
         return;
@@ -496,12 +533,12 @@ const SPREAD: f32 = 1.0;
     var n = 0.0;
     for (var dy = -2; dy <= 2; dy = dy + 1) {
         for (var dx = -2; dx <= 2; dx = dx + 1) {
-            let q = clamp(at + vec2<i32>(dx, dy), vec2<i32>(0), size - vec2<i32>(1));
-            let s = textureLoad(cur_geo, q, 0);
+            let t = home + vec2<i32>(dx, dy);
+            let s = tile_geo[t.y * SIDE + t.x];
             if (s.w <= 0.0 || abs(s.w - g.w) > 0.06 * g.w + 0.05) {
                 continue;
             }
-            let v = textureLoad(raw, q, 0);
+            let v = tile_raw[t.y * SIDE + t.x];
             m1 = m1 + v;
             m2 = m2 + v * v;
             n = n + 1.0;
@@ -583,23 +620,28 @@ fn light(at: vec2<f32>) -> FOut {
     }
     let p = world(at, d);
     let vz = dot(p - u.eye.xyz, u.f.xyz);
-    let pl = world_at(q - vec2<i32>(1, 0));
-    let pr = world_at(q + vec2<i32>(1, 0));
-    let pu = world_at(q - vec2<i32>(0, 1));
-    let pd = world_at(q + vec2<i32>(0, 1));
-    let dx = select(pr - p, p - pl, length(pl - p) < length(pr - p));
-    let dy = select(pd - p, p - pu, length(pu - p) < length(pd - p));
-    var n = normalize(cross(dx, dy));
-    if (dot(n, u.eye.xyz - p) < 0.0) {
-        n = -n;
+    // The same normal as TRACE's, so smooth character and prop normals keep their own lighting history.
+    // The surface buffers' normal where they cover the pixel; else from the nearer neighbour on each axis, turned to the eye.
+    var n: vec3<f32>;
+    if (raster_valid(q, p)) {
+        n = normalize(textureLoad(raster_normal, q, 0).xyz);
+    } else {
+        let pl = world_at(q - vec2<i32>(1, 0));
+        let pr = world_at(q + vec2<i32>(1, 0));
+        let pu = world_at(q - vec2<i32>(0, 1));
+        let pd = world_at(q + vec2<i32>(0, 1));
+        let dx = select(pr - p, p - pl, length(pl - p) < length(pr - p));
+        let dy = select(pd - p, p - pu, length(pu - p) < length(pd - p));
+        n = normalize(cross(dx, dy));
+        if (dot(n, u.eye.xyz - p) < 0.0) {
+            n = -n;
+        }
     }
-    // Use the same normal as TRACE so smooth character/prop normals retain their own lighting history.
-    if (raster_valid(q, p)) { n = normalize(textureLoad(raster_normal, q, 0).xyz); }
     // The four nearest half-size pixels about where the frame's camera saw the point (the pixel itself in the frame's own
     // picture), by place, view depth and normal.
     let size = vec2<i32>(u.size.xy);
     let fp = in_frame(p);
-    let h = fp.xy * 0.5 - vec2<f32>(0.5);
+    let h = fp.xy / u.opt2.w - vec2<f32>(0.5);
     let h0 = vec2<i32>(floor(h));
     let fr = h - floor(h);
     var g = vec4<f32>(0.0);
@@ -621,14 +663,16 @@ fn light(at: vec2<f32>) -> FOut {
         weight = weight + w;
     }
     // A point the frame's camera did not see there (in a picture between frames, a place the frame had hidden behind something
-    // nearer, which the camera has since moved past: the door behind a trunk in a pan): the half-size pixels within 4 of it that
-    // the frame saw at its depth and facing, the nearer the more (the bounce and the shade change little over a surface).
+    // nearer, which the camera has since moved past: the door behind a trunk in a pan): the traced pixels within 8 picture pixels
+    // of it (2 at a quarter of the picture's size) that the frame saw at its depth and facing, the nearer the more (the bounce and
+    // the shade change little over a surface).
     if (matched < 0.02) {
         let c0 = vec2<i32>(round(h));
+        let reach = i32(8.0 / u.opt2.w);
         var near = vec4<f32>(0.0);
         var near_w = 0.0;
-        for (var dy = -4; dy <= 4; dy = dy + 1) {
-            for (var dx = -4; dx <= 4; dx = dx + 1) {
+        for (var dy = -reach; dy <= reach; dy = dy + 1) {
+            for (var dx = -reach; dx <= reach; dx = dx + 1) {
                 let c = clamp(c0 + vec2<i32>(dx, dy), vec2<i32>(0), size - vec2<i32>(1));
                 let s = textureLoad(geo, c, 0);
                 if (s.w <= 0.0) {
@@ -654,14 +698,11 @@ fn light(at: vec2<f32>) -> FOut {
     g = g / weight;
     let clear = clear_at(vz);
     let pixel = vec2<i32>(at);
+    // The bounce in the colour the surface buffers give the pixel's surface; a pixel they do not cover (an effect, a glow, a
+    // degenerate normal) takes none. It traced the eye's ray for it, and that put the scene library's ray search in this pass's
+    // shader: two passes over every picture pixel at the occupancy of a ray-tracing shader, for a few pixels.
     if (raster_valid(pixel, p)) {
         o.add = vec4<f32>(g.rgb * textureLoad(raster_bounce, pixel, 0).rgb * u.opt.x * clear, 0.0);
-    } else {
-        let s = seen(p);
-        if (s.hit != 0u) {
-            let tint = s.vertex / max(max(s.vertex.r, max(s.vertex.g, s.vertex.b)), 1e-3);
-            o.add = vec4<f32>(g.rgb * s.texel * tint * (1.0 - s.shine * s.metal) * s.alpha * u.opt.x * clear, 0.0);
-        }
     }
     let m = 1.0 - g.a * clear;
     o.times = vec4<f32>(m, m, m, 1.0);
@@ -686,10 +727,10 @@ fn light(at: vec2<f32>) -> FOut {
 /// The reflections on the game's shiny surfaces (`gloss`): into `out` (the reflection, and in alpha its weight), at the target's
 /// size.
 const GLOSS_TRACE: &str = r#"
-// Later EE layers can replace depth without being an opaque world surface. Only
-// those pixels still need a camera ray; ordinary rasterized world pixels do not.
+// The pixel's surface from the surface buffers; a pixel they do not cover (its surface's pipeline writes none, or its normal
+// is degenerate) reflects nothing.
 fn primary_surface(p: vec3<f32>, at: vec2<i32>) -> Surface {
-    if (!raster_valid(at, p)) { return seen(p); }
+    if (!raster_valid(at, p)) { var none: Surface; return none; }
     let n = textureLoad(raster_normal, at, 0);
     let b = textureLoad(raster_bounce, at, 0);
     let h = textureLoad(raster_hue, at, 0);
@@ -757,9 +798,26 @@ fn env_brdf(f0: f32, rough: f32, nv: f32) -> f32 {
         return;
     }
     let v = normalize(p - u.eye.xyz);
+    let cosv = clamp(dot(-v, s.n), 0.0, 1.0);
+    // The surface's own reflectance (a Rift Apart material's), else the game's chrome's: the pass's metal F0.
+    let f0 = select(u.opt.y, s.f0, s.f0 >= 0.0);
+    let f = f0 + (1.0 - f0) * pow(1.0 - cosv, 5.0);
+    // A Rift Apart surface reflects what a GGX surface of its roughness (1 - its gloss) does (`env_brdf`); the game's chrome, a
+    // mirror, by its shine and Schlick's Fresnel.
+    let full = select(s.shine * f, env_brdf(s.f0, 1.0 - s.shine, cosv), s.f0 >= 0.0) * u.opt.x;
+    // A reflection too faint to see takes no ray (`size.z`, `FAINT`): nothing at that weight, all of it from twice that, so no
+    // edge shows where a surface's weight crosses it. Nearly every Rift Apart material has some gloss, and seen face on most
+    // reflect 4 to 7 %: every pixel of the picture traced a ray for a sheen. Metals and glossy paint keep theirs, and so does
+    // ground seen at a grazing angle, where the Fresnel term lifts even a rough surface's to 15 to 30 %.
+    let weight = full * clamp(full / u.size.z - 1.0, 0.0, 1.0);
+    if (weight <= 0.0) {
+        textureStore(out, id.xy, vec4<f32>(0.0));
+        return;
+    }
     let wide = s.t * pixel_angle();
-    // Sample four parts of the reflected pixel over successive frames on HIGH, integrated by the reflection history.
-    // Texture mipmaps cannot filter thin geometry such as aiming rings. Keep one ray per frame, including on LOW.
+    // On HIGH the ray goes through each of the traced pixel's 2 x 2 picture pixels in turn over four frames, integrated by the
+    // reflection history: a still picture's reflection takes all four. Texture mipmaps cannot filter thin geometry such as
+    // aiming rings. One ray per frame, as on LOW.
     let sample_id = u32(u.opt2.z) & 3u;
     let offset = select(vec2<f32>(0.0), (vec2<f32>(f32(sample_id & 1u), f32(sample_id >> 1u)) - 0.5) * 0.5, u.opt.z > 1.0);
     let sample_ray = world(at + offset * u.tan.zw / u.size.xy, d) - u.eye.xyz;
@@ -783,15 +841,8 @@ fn env_brdf(f0: f32, rough: f32, nv: f32) -> f32 {
     // An additive ring or flash exists even if the ray finds no opaque background and no on-screen sky. Keep its light
     // independently of the background's coverage; otherwise turning the camera switches the whole reflection on and off.
     let colour = min(c.rgb + h.add * clear_at(s.t + select(u.opt.w, h.t, h.hit != 0u)), vec3<f32>(1.0));
-    let cosv = clamp(dot(-v, s.n), 0.0, 1.0);
-    // The surface's own reflectance (a Rift Apart material's), else the game's chrome's: the pass's metal F0.
-    let f0 = select(u.opt.y, s.f0, s.f0 >= 0.0);
-    let f = f0 + (1.0 - f0) * pow(1.0 - cosv, 5.0);
     // A metal's reflection takes its hue, a paint's or a stone's does not.
     let hue = mix(vec3<f32>(1.0), s.texel / max(max(s.texel.r, max(s.texel.g, s.texel.b)), 1e-3), s.metal);
-    // A Rift Apart surface reflects what a GGX surface of its roughness (1 - its gloss) does (`env_brdf`); the game's chrome, a
-    // mirror, by its shine and Schlick's Fresnel.
-    let weight = select(s.shine * f, env_brdf(s.f0, 1.0 - s.shine, cosv), s.f0 >= 0.0) * u.opt.x;
     textureStore(out, id.xy, finite(vec4<f32>(colour * hue * weight, c.a * weight)));
     textureStore(geo, id.xy, finite(vec4<f32>(s.n, dot(s.p - u.eye.xyz, u.f.xyz))));
 }
@@ -948,8 +999,6 @@ struct History {
     cam: Camera,
 }
 
-/// A pass's pipelines for a frame with no mobies to trace (0) and with them (1).
-type Both<T> = [T; 2];
 /// A pass's pipelines by `variant`: with mobies to trace (+1), with EE layers (+2).
 type Four<T> = [T; 4];
 
@@ -964,8 +1013,8 @@ pub(crate) struct Passes {
     /// The last frame's smoothed light and its normals and depths, and the camera it was traced from (kept over frames).
     history: std::sync::Mutex<Option<History>>,
     gloss_history: std::sync::Mutex<Option<History>>,
-    /// At [mobies traced]: over every pixel, over the mobies'.
-    apply: Both<[wgpu::RenderPipeline; 2]>,
+    /// Over every pixel, over the mobies'.
+    apply: [wgpu::RenderPipeline; 2],
     apply_layout: wgpu::BindGroupLayout,
     gloss: Four<wgpu::ComputePipeline>,
     gloss_layout: wgpu::BindGroupLayout,
@@ -1066,11 +1115,11 @@ impl Passes {
                 cache: crate::pipelines::cache(),
             })
         };
-        let apply = [false, true].map(|m| {
-            let md = module("ray-traced lighting, applied", format!("{ENABLES}enable dual_source_blending;\n{}{COMMON}{SCENE_HELP}{APPLY}", crate::raytrace::scene(m, false)));
-            let pl = scene_layout(&apply_layout, m, false);
+        let apply = {
+            let md = module("ray-traced lighting, applied", format!("enable dual_source_blending;\n{COMMON}{APPLY}"));
+            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("ray-traced lighting, applied"), bind_group_layouts: &[Some(&apply_layout)], immediate_size: 0 });
             [render("ray-traced lighting", &md, &pl, "fs_static", add_times, wgpu::ColorWrites::ALL), render("ray-traced lighting, mobies", &md, &pl, "fs_mobies", add_times, wgpu::ColorWrites::ALL)]
-        });
+        };
         // Premultiplied reflected light plus the picture x (1 - covered share). Additive effects still contribute when the
         // reflected background is unknown (zero coverage); filtering also no longer multiplies edge coverage twice.
         let mix = wgpu::BlendState { color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add }, alpha: wgpu::BlendComponent::REPLACE };
@@ -1200,14 +1249,7 @@ fn variant(f: &RtFrame) -> usize {
     f.has_mobies() as usize + 2 * f.layers_group().is_some() as usize
 }
 
-fn bind_scene_render(p: &mut wgpu::RenderPass, f: &RtFrame) {
-    p.set_bind_group(1, &f.world, &[]);
-    if let Some(g) = f.mobies_group() {
-        p.set_bind_group(2, g, &[]);
-    }
-}
-
-/// The half-size step textures: the rays' light and occlusion, the normals and depths, the smoothed light and occlusion.
+/// The half-size step textures: the reflections'.
 fn half(size: (u32, u32)) -> (u32, u32) {
     (size.0.div_ceil(2), size.1.div_ceil(2))
 }
@@ -1219,7 +1261,10 @@ fn half(size: (u32, u32)) -> (u32, u32) {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn light(f: &RtFrame, device: &wgpu::Device, enc: &mut wgpu::CommandEncoder, depth: &wgpu::Texture, mask: &wgpu::TextureView, target: &wgpu::TextureView, size: (u32, u32), cam: &Camera, fog: &uyafmt::gameplay::Fog, level: u8, ao: u8, mobies: bool, fresh: bool, profile: Option<&crate::gpu_profile::Recording>) -> Result<(), String> {
     let ps = &f.rt.passes;
-    let hs = half(size);
+    // The lighting's step textures (the rays' light and occlusion, the normals and depths, the smoothed light and occlusion): a
+    // pixel of them for each `span` x `span` of the picture's.
+    let span = SPAN[(level.clamp(1, 2) - 1) as usize];
+    let hs = (size.0.div_ceil(span), size.1.div_ceil(span));
     let rays = RAYS[(level.clamp(1, 2) - 1) as usize];
     let occlusion = if ao > 0 { crate::ao::STRENGTH } else { 0.0 };
     let wide = if ao > 0 { WIDE_STRENGTH } else { 0.0 };
@@ -1237,7 +1282,12 @@ pub(crate) fn light(f: &RtFrame, device: &wgpu::Device, enc: &mut wgpu::CommandE
         let (raw, tmp, lv, gv) = (kept[0].create_view(&Default::default()), kept[1].create_view(&Default::default()), light.create_view(&Default::default()), geo.create_view(&Default::default()));
         // The frames traced so far (`TRACE`'s frame: its rays' own directions).
         let frame = ps.frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 1024;
-        let u = pass_u(f, cam, cam, fog, size, [BOUNCE, occlusion, rays as f32, REACH], [hs.0 as f32, hs.1 as f32, OCCLUSION, WIDE], [wide, MOST_SHADE, frame as f32, 0.0]);
+        let mut u = pass_u(f, cam, cam, fog, size, [BOUNCE, occlusion, rays as f32, REACH], [hs.0 as f32, hs.1 as f32, OCCLUSION, WIDE], [wide, MOST_SHADE, frame as f32, span as f32]);
+        // On LOW what the rays meet is not shaded by the key light (`sun`: a shadow ray, or two, from every surface a ray met that
+        // faces the light): the bounce off a surface in shade is the most a quarter brighter.
+        if level < 2 {
+            u.to_light[3] = 0.0;
+        }
         let ub = buffer(device, "ray-traced lighting", bytemuck::bytes_of(&u));
         let g = raster_group(f, device, "ray-traced lighting", &ps.trace_layout, &[ub.as_entire_binding(), wgpu::BindingResource::TextureView(&dv), wgpu::BindingResource::TextureView(&raw), wgpu::BindingResource::TextureView(&gv)])?;
         // Smoothed twice: the rays' light into the second kept texture (7 x 7), then that into the frame's (every other of 9 x 9).
@@ -1275,16 +1325,15 @@ pub(crate) fn light(f: &RtFrame, device: &wgpu::Device, enc: &mut wgpu::CommandE
         (Some(l), Some(c)) => (l, c),
         _ => return Err("native: the ray-traced lighting applied before the frame's own picture traced it".into()),
     };
-    let u = pass_u(f, cam, frame, fog, size, [BOUNCE, occlusion, rays as f32, REACH], [hs.0 as f32, hs.1 as f32, OCCLUSION, WIDE], [wide, MOST_SHADE, 0.0, 0.0]);
+    let u = pass_u(f, cam, frame, fog, size, [BOUNCE, occlusion, rays as f32, REACH], [hs.0 as f32, hs.1 as f32, OCCLUSION, WIDE], [wide, MOST_SHADE, 0.0, span as f32]);
     let ub = buffer(device, "ray-traced lighting, applied", bytemuck::bytes_of(&u));
     let (lv, gv) = (light.create_view(&Default::default()), geo.create_view(&Default::default()));
     let ga = raster_group(f, device, "ray-traced lighting, applied", &ps.apply_layout, &[ub.as_entire_binding(), wgpu::BindingResource::TextureView(&dv), wgpu::BindingResource::TextureView(&lv), wgpu::BindingResource::TextureView(&gv), wgpu::BindingResource::TextureView(mask)])?;
     {
         let timing = crate::gpu_profile::Span::begin(profile, enc, if mobies { "lighting_mobies" } else { "lighting_composite" });
         let mut p = picture_pass(enc, target, "ray-traced lighting", None);
-        p.set_pipeline(&ps.apply[f.has_mobies() as usize][mobies as usize]);
+        p.set_pipeline(&ps.apply[mobies as usize]);
         p.set_bind_group(0, &ga, &[]);
-        bind_scene_render(&mut p, f);
         p.draw(0..3, 0..1);
         drop(p);
         timing.end(enc);
@@ -1295,7 +1344,8 @@ pub(crate) fn light(f: &RtFrame, device: &wgpu::Device, enc: &mut wgpu::CommandE
     Ok(())
 }
 
-/// The reflections on the game's shiny surfaces at `level` (1 low: traced at half the picture's size; 2 high: at its size) over
+/// The reflections on the game's shiny surfaces at `level` (traced at half the picture's size; 2 high: each traced pixel's 2 x 2
+/// picture pixels in turn, 1 low: its first) over
 /// the picture `target` (its texture `picture`, `size` pixels, its depth `depth`) seen from `cam` (`replay::Cmd::RtGloss`):
 /// traced into the frame's `Traced` in the frame's own picture (`fresh`), and mixed in from there.
 #[allow(clippy::too_many_arguments)]
@@ -1309,13 +1359,19 @@ pub(crate) fn gloss(f: &RtFrame, device: &wgpu::Device, enc: &mut wgpu::CommandE
     let mut traced = f.traced.lock().map_err(|_| "native: a frame's ray-traced steps' lock is poisoned")?;
     if fresh {
         let timing = crate::gpu_profile::Span::begin(profile, enc, "reflection_trace_filter");
-        let rs = if level >= 2 { size } else { half(size) };
+        // Half the picture's size at both levels: HIGH's at the picture's took Florana's 4320-line picture 21.9 ms on the RTX
+        // 5070 Ti with every Rift Apart surface tracing, 11.5 with the faint ones skipped (`FAINT`).
+        let rs = half(size);
         let out = ps.texture(device, rs, wgpu::TextureFormat::Rgba16Float);
         let geo = ps.texture(device, rs, wgpu::TextureFormat::Rgba32Float);
         let rv = out.create_view(&Default::default());
         let gv = geo.create_view(&Default::default());
         let frame = ps.gloss_frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 3;
-        let u = pass_u(f, cam, cam, fog, size, [GLOSS, METAL_F0, if level >= 2 { 4.0 } else { 1.0 }, FAR], [rs.0 as f32, rs.1 as f32, 0.0, 0.0], [0.0, 0.0, frame as f32, 0.0]);
+        let mut u = pass_u(f, cam, cam, fog, size, [GLOSS, METAL_F0, if level >= 2 { 4.0 } else { 1.0 }, FAR], [rs.0 as f32, rs.1 as f32, FAINT[(level.clamp(1, 2) - 1) as usize], 0.0], [0.0, 0.0, frame as f32, 0.0]);
+        // On LOW what a reflection meets is not shaded by the key light (`sun`).
+        if level < 2 {
+            u.to_light[3] = 0.0;
+        }
         let ub = buffer(device, "ray-traced reflections", bytemuck::bytes_of(&u));
         let pv = picture.create_view(&Default::default());
         let g = raster_group(f, device, "ray-traced reflections", &ps.gloss_layout, &[ub.as_entire_binding(), wgpu::BindingResource::TextureView(&dv), wgpu::BindingResource::TextureView(&pv), wgpu::BindingResource::TextureView(&rv), wgpu::BindingResource::TextureView(&gv)])?;

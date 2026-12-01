@@ -433,7 +433,15 @@ impl App {
         // The player's settings (`settings.rs`): the display mode, and the resolution unless --height names one.
         let file = format!("{}/settings.txt", self.o.profile);
         NEW_PROFILE.store(!std::path::Path::new(&file).exists() && self.o.height.is_none(), Ordering::Relaxed);
-        let settings = crate::settings::Settings::load(&file)?;
+        let mut settings = crate::settings::Settings::load(&file)?;
+        // A new profile on a screen 800 lines high (the Steam Deck's 1280 x 800): RESOLUTION 800P, the screen's own lines. The
+        // v0.3.0 Deck player drew 1080P there, 1.8 times the screen's pixels brought down to it (issue #11), and a new profile
+        // on its integrated GPU would have had 720P brought up to it (`INTEGRATED_720`, then not set: the screen's own is taken).
+        if NEW_PROFILE.load(Ordering::Relaxed) && monitor.size().height == 800 {
+            settings.values[crate::settings::index("resolution")] = crate::settings::HEIGHTS.iter().position(|&h| h == 800).expect("800 among the heights") as u8;
+            NEW_PROFILE.store(false, Ordering::Relaxed);
+            println!("play: {} is 800 lines high: a new profile's RESOLUTION is 800P", monitor.name().unwrap_or_default());
+        }
         // The update check (`update.rs`), in a thread of its own while the game starts.
         crate::update::start(&self.o.profile, settings.get("update_check") == 1);
         // The native picture's height; its width is the shape of what it is shown on (PLAN 4.2): the monitor's in fullscreen, and
@@ -2030,6 +2038,12 @@ struct Timeline {
     /// The recorder's thread, and the picture it records now (its frame's changes' commands in; its world's come back: `collect`).
     recorder: Recorder,
     recording: Option<Pending>,
+    /// The last picture recorded when it was a scene snapshot's between two frames: the display buffer takes it when a later
+    /// frame's picture is recorded (`record`), or the game's own picture is drawn (`own_picture`). Above the game's rate nearly
+    /// every picture is between two frames (at 360 Hz six a frame, at alphas below 1), and the display buffer kept the last frame
+    /// the renderer drew itself, a quick select's or a menu's: the charged Shock Blaster's flash drew that over the world (the
+    /// player on Daxx, 1 December 2026, the old ammo count and the quick select's weapons over the shot).
+    display_after: Option<crate::replay::DisplayCopy>,
 }
 
 /// The recorder's thread (`Timeline`): a scene snapshot's picture drawn into a command buffer there (`replay::Replay::draw`)
@@ -2162,7 +2176,7 @@ impl Timeline {
         });
         // Until pictures are timed: about what a combat picture takes on this PC.
         let refreshes = vblank.map(Refreshes::start).transpose()?;
-        Ok(Timeline { profile: crate::gpu_profile::Profiler::new("pictures"), period: 1.0 / hz, refreshes, step: 1, holds: Holds::default(), settled: false, recent: Default::default(), fit: Default::default(), rate: FIELD_S, fit_mean: (0.0, 0.0), gpu_ring: Default::default(), gpu_p90: [12.0, 10.0, 12.0], t0: Instant::now(), work: (0.0, 0.0), late: 0, behind: (0.0, 0.0), frames: Default::default(), shown: None, latency: FIELD_S, arrivals: Default::default(), extra: None, counts: [0; 4], since: Instant::now(), capture, gpu: None, staged: None, next: None, presented: None, encode_ms: 5.0, gpu_ms: [12.0, 10.0], display_ms: 1.0, gpu_sum: [0.0; 2], gpu_n: [0; 2], unapplied: Default::default(), recorder: Recorder::start(device.clone(), queue.clone())?, recording: None })
+        Ok(Timeline { profile: crate::gpu_profile::Profiler::new("pictures"), period: 1.0 / hz, refreshes, step: 1, holds: Holds::default(), settled: false, recent: Default::default(), fit: Default::default(), rate: FIELD_S, fit_mean: (0.0, 0.0), gpu_ring: Default::default(), gpu_p90: [12.0, 10.0, 12.0], t0: Instant::now(), work: (0.0, 0.0), late: 0, behind: (0.0, 0.0), frames: Default::default(), shown: None, latency: FIELD_S, arrivals: Default::default(), extra: None, counts: [0; 4], since: Instant::now(), capture, gpu: None, staged: None, next: None, presented: None, encode_ms: 5.0, gpu_ms: [12.0, 10.0], display_ms: 1.0, gpu_sum: [0.0; 2], gpu_n: [0; 2], unapplied: Default::default(), recorder: Recorder::start(device.clone(), queue.clone())?, recording: None, display_after: None })
     }
 
     /// Whether frames wait to be shown on the timeline.
@@ -2509,6 +2523,14 @@ impl Timeline {
         while self.frames.len() > 1 && self.frames[0].field < j {
             passed.extend(self.frames.pop_front().and_then(|f| f.outbox));
         }
+        // The last picture of the frame before into the display buffer, when it was drawn between two frames: before the changes
+        // of the frames after it, whose grab and draws read it (the picture before is submitted).
+        let field = self.frames[0].field;
+        if let Some(d) = self.display_after.take_if(|d| d.field != field) {
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("the frame before into the display buffer") });
+            d.record(&device, &mut enc);
+            queue.submit([enc.finish()]);
+        }
         for o in passed {
             o.apply(&queue);
         }
@@ -2524,6 +2546,8 @@ impl Timeline {
         // A picture between the two, under the replay's flag (a later frame laying ties out anew sets it before it writes them).
         let stale = f.replay.stale().lock().map_err(|_| "play: a replay's flag is poisoned")?;
         let between = alpha < 0.9995 && f.replay.between() && !*stale;
+        // Drawn at the frame's own time, a scene snapshot's picture puts itself into the display buffer (`replay::Replay::draw`).
+        self.display_after = if between { f.replay.display_copy(&f.pic) } else { None };
         let first = f.replay.prepared && !f.replay.rendered.load(Ordering::Acquire);
         let started = Instant::now();
         let profile = self.profile.as_mut().filter(|_| f.replay.prepared || between).and_then(|p| p.begin(&device, &queue, f.field, first, if between { alpha } else { 1.0 }, f.replay.size));
@@ -2664,7 +2688,11 @@ impl Timeline {
     }
 
     /// Every picture on its way waited for and shown, in order: before a picture drawn outside the timeline's steps, whose
-    /// commands then follow theirs (they share the snapshots' view buffers and traced lighting).
+    /// commands then follow theirs (they share the snapshots' view buffers and traced lighting). Done only with none left on
+    /// the GPU: showing a picture submits the one staged behind it (`show`). Left there as the timeline stopped (a menu, a
+    /// level's load screen), it waited, unseen, until the next level's first picture on the timeline, and was shown then: a
+    /// picture of the level before, 18 s after its field, its "GPU time" the 18 s (the player's v0.3.0 log, level 12 to 5,
+    /// 1 December 2026), which set the pace and the latency the pictures were planned with: 2 to 9 pictures a second for 5 s.
     fn drain(&mut self, screen: &mut Screen) -> Result<(), String> {
         loop {
             if let Some(mut p) = self.gpu.take() {
@@ -2678,6 +2706,9 @@ impl Timeline {
             }
             while self.recording.is_some() {
                 self.collect(Some(Duration::from_secs(10)))?;
+            }
+            if self.gpu.is_some() {
+                continue;
             }
             match self.staged.take() {
                 Some(p) => self.submit(screen, p),
@@ -2695,8 +2726,13 @@ impl Timeline {
         }
         self.drain(screen)?;
         // Every frame's changes, in order, up to the newest's; the frames before it are passed (their changes would not be
-        // undone for a picture of theirs).
+        // undone for a picture of theirs). Before them the last picture into the display buffer, when it was between two frames.
         let queue = screen.queue.clone();
+        if let Some(d) = self.display_after.take() {
+            let mut enc = screen.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("the last picture into the display buffer") });
+            d.record(&screen.device, &mut enc);
+            queue.submit([enc.finish()]);
+        }
         for o in self.unapplied.drain(..) {
             o.apply(&queue);
         }
@@ -2735,6 +2771,9 @@ impl Timeline {
         self.shown = None;
         self.next = None;
         self.fit.clear();
+        // The pictures' line (`show`) counts from the timeline's next start: counted across the time it stood (a load, a menu),
+        // its first line after a level's load said 0.8 pictures a second for the 18 s since its last.
+        (self.counts, self.work, self.behind, self.late, self.gpu_sum, self.gpu_n, self.since) = ([0; 4], (0.0, 0.0), (0.0, 0.0), 0, [0.0; 2], [0; 2], Instant::now());
         Ok(newest)
     }
 
