@@ -201,6 +201,10 @@ pub const CAMERA_GAME: Camera = Camera { mouse_speed: 1.0, mouse_invert: (false,
 /// a full push.
 const STICK_OUTER: f32 = 0.05;
 
+/// How far from an axis (degrees) the right stick's push still reads full on it (`shape`): a full push within 25 degrees of
+/// level reaches the strafe camera's fast turn; on the diagonal each axis reads 0.78 of the push.
+const RIGHT_FULL: f32 = 25.0;
+
 /// A controller's sticks (`Pad::sticks`: right x, y, then left x, y; 0..255, up 0) as the game is to read them, from the stick's
 /// own place. The game reads a byte's distance from 127 as nothing below 48 and as (d - 48) / 76 from there to 124 (its own
 /// square dead zone, 38 % of each axis, the DualShock 2's). It measures the left stick's push as the mean of its larger axis and
@@ -211,9 +215,16 @@ const STICK_OUTER: f32 = 0.05;
 /// don't reach full run speed (unlike KB)", "deadzones feel off"). Here each stick has a round dead zone of its own (`dead`, the
 /// settings' MOVE STICK and CAMERA STICK DEAD ZONE), the push past it rescaled to the whole range. The left stick's push is
 /// written so that the game measures 0.25 just past the dead zone (its slowest walk) up to 1 at the rim, the same in every
-/// direction (the game's measure inverted: 2 / (1 + the larger share of the direction)); the right stick keeps its circle, since
-/// the camera turns by each axis alone. Each value is then written as the byte the game's own zone and range read back as
-/// exactly that value.
+/// direction (the game's measure inverted: 2 / (1 + the larger share of the direction)). The right stick's push is its share of
+/// the travel past the dead zone in each axis's direction, read full on an axis within `RIGHT_FULL` of it: the lock-strafe and
+/// first person cameras (fps_cam_update, Veldin 0x410B08: +0x2F4 to +0x368) square the stick's left-right value and, held above
+/// 0.99 (0.995 before the square) for 9 frames, switch to their fast turn, a fixed rate (the camera's +0x48) in place of the
+/// push's, until it drops to 0.99 again. With the stick's circle kept (26 November to 2 December 2026), left-right read 0.995
+/// only within 5.7 degrees of level, so a full push a little up or down never turned fast and a level one did after its 9
+/// frames (the player, 2 December 2026, a DualSense on lock-strafe: "The speed of the camera rotation varies seemingly
+/// randomly, sometimes its slow then speeds up, sometimes its always slow, sometimes its always fast. This wasnt an issue in
+/// early released versions"). Each value is then written as the byte the game's own zone and range read back as exactly that
+/// value.
 pub fn shape(sticks: [u8; 4], dead: (f32, f32)) -> [u8; 4] {
     let mut out = [0x80; 4];
     for (at, dead, left) in [(0, dead.1, false), (2, dead.0, true)] {
@@ -225,10 +236,16 @@ pub fn shape(sticks: [u8; 4], dead: (f32, f32)) -> [u8; 4] {
         }
         let s = ((r - dead) / (1.0 - dead - STICK_OUTER)).min(1.0);
         let (ux, uy) = (x / r, y / r);
-        let k = if left { (0.25 + 0.75 * s) * 2.0 / (1.0 + ux.abs().max(uy.abs())) } else { s };
+        let (ax, ay) = if left {
+            let k = (0.25 + 0.75 * s) * 2.0 / (1.0 + ux.abs().max(uy.abs()));
+            (ux * k, uy * k)
+        } else {
+            let full = RIGHT_FULL.to_radians().cos();
+            (s * (ux / full).clamp(-1.0, 1.0), s * (uy / full).clamp(-1.0, 1.0))
+        };
         let byte = |a: f32| if a == 0.0 { 0x80 } else { (127.0 + a.signum() * (48.0 + 76.0 * a.abs().min(1.0)).round()).clamp(3.0, 251.0) as u8 };
-        out[at] = byte(ux * k);
-        out[at + 1] = byte(uy * k);
+        out[at] = byte(ax);
+        out[at + 1] = byte(ay);
     }
     out
 }
