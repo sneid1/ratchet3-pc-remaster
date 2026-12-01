@@ -94,31 +94,53 @@ fn indexed_key(psm: u32, w: usize, h: usize, indices: &[u8]) -> Result<(u64, u32
 /// matching both actual image bytes and an actual palette are preloaded, not all files in the pack or fabricated pairings.
 #[derive(Default)]
 pub(crate) struct PalettedNames {
-    images: HashSet<(u64, u32)>,
-    palettes: HashSet<u64>,
+    /// Each image's key and the palette indices its texels use (a bit each), for the alpha ceiling of a pairing (`ceiling_of`).
+    images: HashMap<(u64, u32), [u64; 4]>,
+    /// Each palette's hash and its colours' alphas in index order.
+    palettes: HashMap<u64, [u8; 256]>,
 }
 
 impl PalettedNames {
     pub(crate) fn image(&mut self, psm: u32, w: usize, h: usize, indices: &[u8]) -> Result<(), String> {
-        self.images.insert(indexed_key(psm, w, h, indices)?);
+        let used = self.images.entry(indexed_key(psm, w, h, indices)?).or_insert([0; 4]);
+        for &i in indices {
+            used[i as usize >> 6] |= 1 << (i & 63);
+        }
         Ok(())
     }
 
     /// A 256-colour palette in index order, exactly as `name` receives it from `core::GsLevel`.
     pub(crate) fn palette(&mut self, clut: &[[u8; 4]]) {
-        self.palettes.insert(xxh3_64(&clut.iter().flatten().copied().collect::<Vec<_>>()));
+        let mut alphas = [0u8; 256];
+        for (a, c) in alphas.iter_mut().zip(clut) {
+            *a = c[3];
+        }
+        self.palettes.insert(xxh3_64(&clut.iter().flatten().copied().collect::<Vec<_>>()), alphas);
     }
 
     pub(crate) fn preload(&self, device: &wgpu::Device, queue: &wgpu::Queue, label: &str) -> Result<(), String> {
-        note_ui(self.images.iter().copied())?;
+        note_ui(self.images.keys().copied())?;
         let names: Vec<TexName> = {
-            let g = HD.lock().map_err(|_| "texnames: the pack folder's lock is poisoned")?;
-            let Some(hd) = g.as_ref() else { return Ok(()) };
-            hd.files.keys().chain(hd.rift_files.keys()).chain(hd.rift.iter().flat_map(|r| r.keys()))
-                .filter(|n| self.images.contains(&(n.tex0, n.bits)) && self.palettes.contains(&n.clut)).copied().collect()
+            let mut g = HD.lock().map_err(|_| "texnames: the pack folder's lock is poisoned")?;
+            let Some(hd) = g.as_mut() else { return Ok(()) };
+            let names: Vec<TexName> = hd.files.keys().chain(hd.rift_files.keys()).chain(hd.rift.iter().flat_map(|r| r.keys()))
+                .filter(|n| self.images.contains_key(&(n.tex0, n.bits)) && self.palettes.contains_key(&n.clut)).copied().collect();
+            for n in &names {
+                let (used, alphas) = (&self.images[&(n.tex0, n.bits)], &self.palettes[&n.clut]);
+                let top = (0..256).filter(|&i| used[i >> 6] >> (i & 63) & 1 != 0).map(|i| alphas[i]).max().ok_or("texnames: an image with no texels")?;
+                hd.ceilings.insert(*n, top.max(0x80));
+            }
+            names
         };
         preload_names(device, queue, &names, false, label)
     }
+}
+
+/// The highest alpha `t`'s texels have, at least 0x80 (`Hd::ceilings`): a replacement's alpha is capped there (`decode`).
+fn alpha_ceiling(t: &uyafmt::core::Texture) -> Result<u8, String> {
+    let g = t.gs.as_ref().ok_or("texnames: a texture with no GS form")?;
+    let top = g.texels.iter().map(|&i| g.clut[i as usize][3]).max().ok_or("texnames: a texture with no texels")?;
+    Ok(top.max(0x80))
 }
 
 /// `t` as PCSX2 dumps it (its RGBA with the palette applied, alpha on the GS scale, 0x80 opaque), to `<dir>/<stem>.png` unless the
@@ -284,6 +306,10 @@ struct Hd {
     /// The level's replacements on the GPU: those `preload` uploaded as it loaded, and those of textures first drawn after the
     /// load (`hd`), each decoded once; emptied when the next level loads.
     views: HashMap<TexName, HdView>,
+    /// Per name, the game's own texture's highest alpha, at least 0x80 (`alpha_ceiling`), noted where a texture is named for its
+    /// replacement (`hd_get`, `preload`, `PalettedNames::preload`): its replacement's alpha is capped there (`decode`). A name
+    /// is its texture's data, so a ceiling holds for every level.
+    ceilings: HashMap<TexName, u8>,
     /// The level's Rift Apart material maps on the GPU, by material, the same way (`rift`).
     materials: HashMap<String, wgpu::TextureView>,
     /// Since the last `take_counts`: textures named, textures replaced, naming errors.
@@ -301,7 +327,8 @@ struct Hd {
 /// What the background worker is asked for: a pack file's replacement or a Rift Apart material's map (by its key).
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Want {
-    Pack(TexName),
+    /// A pack file's replacement and its alpha ceiling (`Hd::ceilings`).
+    Pack(TexName, u8),
     Map(String),
 }
 
@@ -769,7 +796,7 @@ pub(crate) fn open(dir: &Path, rift: Option<&Path>) -> Result<(), String> {
         scan(&replacements, &mut rift_files, &mut d, &mut o)?;
         println!("textures: {} remaster replacements in {} ({d} duplicates, {o} other files), drawn while UPDATED TEXTURES is on", rift_files.len(), replacements.display());
     }
-    *HD.lock().map_err(|_| "texnames: the pack folder's lock is poisoned")? = Some(Hd { files, rift_dir, rift, rift_files, lights, relief, views: HashMap::new(), materials: HashMap::new(), named: 0, replaced: 0, errors: Vec::new(), gpu: None, worker: None, inflight: HashSet::new(), failed: None });
+    *HD.lock().map_err(|_| "texnames: the pack folder's lock is poisoned")? = Some(Hd { files, rift_dir, rift, rift_files, lights, relief, views: HashMap::new(), ceilings: HashMap::new(), materials: HashMap::new(), named: 0, replaced: 0, errors: Vec::new(), gpu: None, worker: None, inflight: HashSet::new(), failed: None });
     Ok(())
 }
 
@@ -805,6 +832,20 @@ impl Hd {
             TEXTURES_HUD if !is_ui(n) => None,
             _ => self.rift_files.get(n).or_else(|| self.files.get(n)),
         }
+    }
+
+    /// Notes `t`'s alpha ceiling under its name `n` when a pack or the remaster has a file for it, at any UPDATED TEXTURES level
+    /// (the level can change while the texture is held), once.
+    fn note_ceiling(&mut self, n: TexName, t: &uyafmt::core::Texture) -> Result<(), String> {
+        if !self.ceilings.contains_key(&n) && (self.files.contains_key(&n) || self.rift_files.contains_key(&n)) {
+            self.ceilings.insert(n, alpha_ceiling(t)?);
+        }
+        Ok(())
+    }
+
+    /// `n`'s alpha ceiling (`ceilings`), noted when its texture was named for its replacement.
+    fn ceiling(&self, n: &TexName) -> Result<u8, String> {
+        self.ceilings.get(n).copied().ok_or_else(|| format!("texnames: {}: a replacement asked for by name before its texture was named", n.stem()))
     }
 }
 
@@ -870,18 +911,20 @@ fn hd_get(device: &wgpu::Device, queue: &wgpu::Queue, t: &uyafmt::core::Texture,
     if let Some(dir) = DUMP.lock().map_err(|_| "texnames: the dump lock is poisoned")?.as_ref() {
         dump(dir, t, &name.stem())?;
     }
+    hd.note_ceiling(name, t)?;
     let Some(file) = hd.file(&name).cloned() else { return Ok((None, false)) };
     hd.replaced += 1;
     if let Some(v) = hd.views.get(&name) {
         return Ok((Some(v.clone()), false));
     }
     hd.gpu.get_or_insert_with(|| (device.clone(), queue.clone()));
+    let ceiling = hd.ceiling(&name)?;
     if background {
-        hd.request(Want::Pack(name), file)?;
+        hd.request(Want::Pack(name, ceiling), file)?;
         return Ok((None, true));
     }
     let t0 = std::time::Instant::now();
-    let v = to_gpu(device, queue, &decode(&file)?, usize::MAX)?;
+    let v = to_gpu(device, queue, &decode(&file, ceiling)?, usize::MAX)?;
     decoded_now(&file, false, t0);
     hd.views.insert(name, v.clone());
     Ok((Some(v), false))
@@ -958,7 +1001,7 @@ impl Hd {
             (Some(v), _) => Some(v.clone()),
             (None, Some(file)) => {
                 let t0 = std::time::Instant::now();
-                let v = to_gpu(&device, &queue, &decode(&file)?, usize::MAX)?;
+                let v = to_gpu(&device, &queue, &decode(&file, self.ceiling(name)?)?, usize::MAX)?;
                 decoded_now(&file, false, t0);
                 self.views.insert(*name, v.clone());
                 Some(v)
@@ -989,7 +1032,7 @@ impl Hd {
         if let Some(v) = self.views.get(name) {
             return Ok(Got::Now(Some(v.clone())));
         }
-        self.request(Want::Pack(*name), file)?;
+        self.request(Want::Pack(*name, self.ceiling(name)?), file)?;
         Ok(Got::Later)
     }
 
@@ -1070,7 +1113,7 @@ pub(crate) fn poll() -> Result<u64, String> {
             hd.inflight.remove(&l.want);
             any = true;
             match (l.want, l.result) {
-                (Want::Pack(n), Ok(Done::Pack(v))) => {
+                (Want::Pack(n, _), Ok(Done::Pack(v))) => {
                     hd.views.entry(n).or_insert(v);
                 }
                 (Want::Map(k), Ok(Done::Map(v))) => {
@@ -1114,7 +1157,7 @@ fn decode_worker(rx: std::sync::mpsc::Receiver<Job>, device: wgpu::Device, queue
         }
         let t0 = std::time::Instant::now();
         let result = match &job.want {
-            Want::Pack(_) => decode(&job.file).and_then(|r| to_gpu(&device, &queue, &r, UPLOAD_BAND)).map(Done::Pack),
+            Want::Pack(_, ceiling) => decode(&job.file, *ceiling).and_then(|r| to_gpu(&device, &queue, &r, UPLOAD_BAND)).map(Done::Pack),
             Want::Map(_) => decode_map(&job.file).and_then(|l| upload(&device, &queue, "Rift Apart material", &l.iter().map(|l| (l.w, l.h, &l.rgba[..])).collect::<Vec<_>>(), UPLOAD_BAND)).map(Done::Map),
         };
         if result.is_ok() {
@@ -1245,10 +1288,19 @@ pub(crate) fn flat_material(device: &wgpu::Device, queue: &wgpu::Queue) -> Resul
 
 /// A pack file decoded: its image as level 0 and the levels below it, less the top levels the UPDATED TEXTURES level drops
 /// (`capped`: the textures' cap).
-fn decode(file: &Path) -> Result<Repl, String> {
+fn decode(file: &Path, ceiling: u8) -> Result<Repl, String> {
     let (w, h, mut rgba) = std::fs::read(file).map_err(|e| e.to_string()).and_then(|b| crate::pic::read_png(&b)).map_err(|e| format!("textures: {}: {e}", file.display()))?;
-    // A pack's alpha is the GS's (0x80 opaque): above 0x80 is opaque.
-    rgba.chunks_exact_mut(4).for_each(|p| p[3] = p[3].min(0x80));
+    // A pack's alpha is the GS's (0x80 opaque), as PCSX2 dumps a texture and draws a pack, capped at the game's own texture's
+    // highest alpha (`ceiling`, at least 0x80): above 0x80 is the frame's alpha the game's glow spreads, so a texture that glows
+    // keeps its glow and one that does not stays opaque at 0x80. Until 2 December 2026 every pack texel was capped at 0x80 (as
+    // rac-engine's scalings gave), so each glowing texture a pack replaced lost its glow: the Starship Phoenix's arch tubes
+    // (50fca40b0c39d90b-8a595f0ccf14ffbe-00001dd3, alpha above 0x80 throughout, up to 0xF1, replaced by texmaster-pal-gapfill
+    // with alpha above 0x80 throughout; public issue #19, "Missing glow on lights on the Starship Phoenix"). Of the 778 textures
+    // reddyxd-uya and texmaster-pal-gapfill replace on Veldin, Florana and the Phoenix, none has alpha above 0x80 where the
+    // game's own has none, and the 8 whose own texture glows keep it above 0x80. The remaster's own replacements (the Rift
+    // Apart folder's `replacements`, upscaled) put some texels just above 0x80 where the game's texture is opaque at 0x80 (up to
+    // 15 % of one Florana texture): the ceiling keeps those at 0x80, as the cap did.
+    rgba.chunks_exact_mut(4).for_each(|p| p[3] = p[3].min(ceiling));
     let min_alpha = rgba.chunks_exact(4).map(|p| p[3]).min().ok_or_else(|| format!("textures: {}: an empty image", file.display()))?;
     Ok(Repl { levels: capped(vec![Level { w, h, rgba }], crate::enhance::texture_caps().map(|c| c.0)), min_alpha })
 }
@@ -1258,7 +1310,16 @@ fn decode(file: &Path) -> Result<Repl, String> {
 /// pack files took 1.5 to 3.9 s; all decoded before any was uploaded and all staged before one submit, they held 600 MB more
 /// memory through the level.
 pub(crate) fn preload(device: &wgpu::Device, queue: &wgpu::Queue, textures: &[&uyafmt::core::Texture]) -> Result<(), String> {
-    let names: Vec<_> = textures.iter().filter_map(|t| name(t).ok().flatten()).collect();
+    let mut names = Vec::new();
+    {
+        let mut g = HD.lock().map_err(|_| "texnames: the pack folder's lock is poisoned")?;
+        let Some(hd) = g.as_mut() else { return Ok(()) };
+        for t in textures {
+            let Ok(Some(n)) = name(t) else { continue };
+            hd.note_ceiling(n, t)?;
+            names.push(n);
+        }
+    }
     preload_names(device, queue, &names, true, "scene")
 }
 
@@ -1266,7 +1327,7 @@ pub(crate) fn preload(device: &wgpu::Device, queue: &wgpu::Queue, textures: &[&u
 /// initial scene preload resets it; HUD/GS RAM preloading must retain the already uploaded scene and character materials.
 fn preload_names(device: &wgpu::Device, queue: &wgpu::Queue, names: &[TexName], reset: bool, label: &str) -> Result<(), String> {
     // The level's pack files, then its Rift Apart materials' maps (`rift`).
-    let (jobs, maps): (Vec<(TexName, PathBuf)>, Vec<(String, PathBuf)>) = {
+    let (jobs, maps): (Vec<(TexName, PathBuf, u8)>, Vec<(String, PathBuf)>) = {
         let mut g = HD.lock().map_err(|_| "texnames: the pack folder's lock is poisoned")?;
         let Some(hd) = g.as_mut() else { return Ok(()) };
         if reset {
@@ -1288,7 +1349,7 @@ fn preload_names(device: &wgpu::Device, queue: &wgpu::Queue, names: &[TexName], 
         for n in names.iter().copied().filter(|n| seen.insert(*n)) {
             if !hd.views.contains_key(&n) {
                 if let Some(f) = hd.file(&n) {
-                    jobs.push((n, f.clone()));
+                    jobs.push((n, f.clone(), hd.ceiling(&n)?));
                 }
             }
             if let Some(s) = hd.surface(&n)? {
@@ -1304,7 +1365,7 @@ fn preload_names(device: &wgpu::Device, queue: &wgpu::Queue, names: &[TexName], 
                 }
             }
         }
-        jobs.sort_unstable_by_key(|(n, _)| (n.tex0, n.clut, n.bits));
+        jobs.sort_unstable_by_key(|(n, _, _)| (n.tex0, n.clut, n.bits));
         maps.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         (jobs, maps)
     };
@@ -1342,9 +1403,9 @@ fn preload_names(device: &wgpu::Device, queue: &wgpu::Queue, names: &[TexName], 
         for _ in 0..threads {
             let (tx, next, jobs) = (tx.clone(), &next, &jobs);
             s.spawn(move || loop {
-                let Some((n, file)) = jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else { return };
+                let Some((n, file, ceiling)) = jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else { return };
                 // A closed channel: the uploads stopped on an error, which they return.
-                if tx.send(decode(file).map(|r| (*n, r))).is_err() {
+                if tx.send(decode(file, *ceiling).map(|r| (*n, r))).is_err() {
                     return;
                 }
             });

@@ -943,6 +943,21 @@ impl Device {
         // the result of the poll.
         let result = if queue_empty {
             if let Some(wait_submission_index) = wait_submission_index {
+                // PORT CHANGE (README_PORT.txt, fifth change): another thread's `maintain` may have
+                // read the fence after this one did and retired every submission up to its newer
+                // value, so the queue is empty while `current_finished_submission` is older than
+                // the wait. The fence is read again: it is at least the other thread's value.
+                let current_finished_submission = if current_finished_submission >= wait_submission_index {
+                    current_finished_submission
+                } else {
+                    match unsafe { self.raw().get_fence_value(self.fence.as_ref()) } {
+                        Ok(fence_value) => fence_value,
+                        Err(e) => {
+                            let hal_error: WaitIdleError = self.handle_hal_error(e).into();
+                            return (user_closures, Err(hal_error));
+                        }
+                    }
+                };
                 // Assert to ensure that if we received a queue empty status, the fence shows the
                 // correct value. This is defensive, as this should never be hit.
                 assert!(

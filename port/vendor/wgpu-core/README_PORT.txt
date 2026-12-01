@@ -1,4 +1,4 @@
-wgpu-core 30.0.1 as shipped on crates.io, with FOUR changes for the port (MIT OR Apache-2.0, see LICENSE.MIT / LICENSE.APACHE).
+wgpu-core 30.0.1 as shipped on crates.io, with FIVE changes for the port (MIT OR Apache-2.0, see LICENSE.MIT / LICENSE.APACHE).
 The port's native renderer (port/uya) and its play window draw through wgpu 30; this copy is the one the port's workspace builds
 (port/Cargo.toml, [patch.crates-io]).
 
@@ -18,6 +18,15 @@ What changed (each place marked "PORT CHANGE")
      against whatever reference the command buffer last held (WebGPU: a bundle's draws use the pass's). The port's sky, drawn
      where the terrain's cover left the stencil 0 (port/uya/src/native.rs `Cover`), was right in a dump's first frame and gone in
      the next (the shadow steps' reference left over).
+  5. src/device/resource.rs, `Device::maintain`: when the queue is empty but the fence value this call read is below the
+     submission it waited for, the fence is read again before the "If the queue is empty" assertion. Two threads poll the port's
+     device at once: the presenter waits for its picture's submission with a timeout (`play.rs` `finished`), and the "uya gpu
+     clock" thread polls every half millisecond while a picture is pending. When the presenter's wait timed out and it read the
+     fence, and the clock thread then read a newer value and retired every submission, the presenter found the queue empty with
+     its older value, and the assertion ended the game: public issue #11, a Steam Deck on v0.4.1, Florana, "thread 'uya present'
+     panicked at vendor\wgpu-core\src\device\resource.rs:948:17: If the queue is empty, the current submission index (163871)
+     should be at least the wait submission index (163874)". A slow GPU times the presenter's waits out often, which opens the
+     gap.
   Nothing else differs from the published crate (compare with `diff -r` against the crate unpacked from crates.io; only the .cargo-ok
   marker file is missing here).
 
