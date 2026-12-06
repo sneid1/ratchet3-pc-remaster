@@ -165,6 +165,8 @@ pub(crate) struct Frame {
     pointer: Option<(f32, f32)>,
     /// The player's bindings: what the prompts show (`prompts::Look::bindings`).
     bindings: crate::bindings::Bindings,
+    /// The angle the culls that made the frame opened the view by (`replay::Opening`): its camera's (`native::Camera::open`).
+    open: f32,
 }
 
 /// What the renderer is sent: a field's frame, or a movie's picture (`cinema.rs`).
@@ -853,7 +855,7 @@ fn render(iso: &str, height: u32, settings: crate::settings::Settings, atlas: &s
         (true, Some(h)) if h > 61.0 => match VBlank::open(&name) {
             Ok(v) => Some(v),
             Err(e) => {
-                println!("play: {e}: each of the game's frames shown as it is drawn");
+                println!("{e}: each of the game's frames shown as it is drawn");
                 None
             }
         },
@@ -1011,6 +1013,7 @@ fn render(iso: &str, height: u32, settings: crate::settings::Settings, atlas: &s
             }
             Ok((fj, w)) => {
                 carried.extend(read_back);
+                native.cull_open = fr.open;
                 native.render_walked(&fr.ram, &fj, level, &std::mem::take(&mut carried), w)
             }
             Err(e) => Err(e),
@@ -1395,8 +1398,8 @@ const PLAIN_MOST: u32 = 4;
 ///   faster one only after `PLAIN_FASTER_AFTER` with room (`PLAIN_CLEARED_AFTER` with half to spare), each doubled (up to 8 times, `Plain::backoff`)
 ///   when a faster pace failed soon after it was taken and reset after `PLAIN_STABLE` without a failure; after `PLAIN_TRIAL_AFTER` at a
 ///   slower pace that holds, the next faster one is tried whatever the times say (a GPU that lowers its clock with time to spare
-///   overstates its time at the slower pace); a gap (a load) and the pictures
-///   of a menu leave `Holds` alone (reset), and every change is logged with the times and what each pace admits (the Steam Deck,
+///   overstates its time at the slower pace); a gap (a load) leaves `Holds` alone (reset), a menu is paced on its own pictures
+///   and the world's pace comes back with the world (`Plain::menu`), and every change is logged with the times and what each pace admits (the Steam Deck,
 ///   public issue #11: 30 and 60 a second within a hundred fields, a quarter to half of the pictures late).
 /// - Each picture is presented `latency` after its field began (the game's fields begin at its even rate): the presenter submits
 ///   each frame's world (`Native::defer_world`), and once it is done makes its window copy, which is presented at its time by a
@@ -1443,6 +1446,22 @@ struct Plain {
     /// Since the last line: the pictures and of them those late (their world done after their time); when it began.
     counts: (u64, u64),
     since: Instant,
+    /// While a menu is shown: the world's pace as the menu found it, which comes back with the world (`Plain::menu`).
+    world: Option<WorldPace>,
+}
+
+/// The plain path's pace for the world, kept while a menu is shown (`Plain::menu`): the pace, its backoff, when it last went
+/// faster and when a faster one failed, when it changed (moved on by the menu's time when it comes back), its trial and the next
+/// trial's wait; and when the menu came.
+struct WorldPace {
+    pace: u32,
+    backoff: u32,
+    raised: Option<Instant>,
+    failed: Option<Instant>,
+    changed: Instant,
+    trial: bool,
+    trial_wait: u32,
+    at: Instant,
 }
 
 /// `v` onto the end of a ring of the last 120.
@@ -1571,7 +1590,7 @@ impl Holds {
 
 impl Plain {
     fn new() -> Plain {
-        Plain { pace: 1, latency: 0.0, arrivals: Default::default(), build: Default::default(), gpu: Default::default(), recent: Default::default(), present_ms: 1.0, last: None, last_at: None, holds: Holds::default(), settled: false, backoff: 1, raised: None, failed: None, changed: Instant::now(), trial: false, trial_wait: 1, counts: (0, 0), since: Instant::now() }
+        Plain { pace: 1, latency: 0.0, arrivals: Default::default(), build: Default::default(), gpu: Default::default(), recent: Default::default(), present_ms: 1.0, last: None, last_at: None, holds: Holds::default(), settled: false, backoff: 1, raised: None, failed: None, changed: Instant::now(), trial: false, trial_wait: 1, counts: (0, 0), since: Instant::now(), world: None }
     }
 
     /// Picture `field`'s time (its field began at `at`, the renderer's time on it `build_ms`), once its world is done on the GPU:
@@ -1623,13 +1642,11 @@ impl Plain {
             _ => self.latency = need,
         }
         self.last_at = Some(at);
-        // A menu's pictures (the pause menu, the options, a vendor: little to draw) say nothing of what the world takes: they leave
-        // the pace and what has held toward changing it alone.
-        if uyart::menu_shown() {
-            self.holds = Holds::default();
-        } else {
-            self.cadence(field);
+        let menu = uyart::menu_shown();
+        if menu != self.world.is_some() {
+            self.menu(field, menu);
         }
+        self.cadence(field);
         let target = at + Duration::from_secs_f64(self.latency);
         self.counts.1 += (done > target) as u64;
         Ok(target)
@@ -1646,6 +1663,29 @@ impl Plain {
             let (n, late) = self.counts;
             println!("play: field {field}: {:.1} pictures a second, of one field in {}: each {:.1} ms after its field began, {late} of {n} late; the frame builder {:.1} ms and the GPU {:.1} ms a picture (9 in 10)", n as f64 / secs, self.pace, self.latency * 1e3, ring_p90(&self.build), ring_p90(&self.gpu));
             (self.counts, self.since) = ((0, 0), now);
+        }
+    }
+
+    /// A menu shown (`shown`) or gone. A menu's pictures (the pause menu, the options, a vendor: little to draw) say nothing of what
+    /// the world takes, so the world's pace is kept (`WorldPace`) and the menu is paced on its own pictures from the first, as a
+    /// level's start is; the world's pace comes back with the world, and the menu's times count for neither. When a menu left the
+    /// pace alone, the world's slower pace stayed through it: public issue #28's player (an i7-6700K; the frame builder 26 ms a
+    /// frame in Thyrranosis's boss fight, which holds 30 a second) sat six minutes in the pause menu at 30 a second, its pictures
+    /// 4 to 5 ms on the frame builder and 4.2 on the GPU, while eight changes of the settings showed nothing.
+    fn menu(&mut self, field: u64, shown: bool) {
+        let now = Instant::now();
+        let was = self.pace;
+        (self.recent, self.holds) = Default::default();
+        if shown {
+            self.world = Some(WorldPace { pace: self.pace, backoff: self.backoff, raised: self.raised, failed: self.failed, changed: self.changed, trial: self.trial, trial_wait: self.trial_wait, at: now });
+            (self.settled, self.backoff, self.raised, self.failed, self.changed, self.trial, self.trial_wait) = (false, 1, None, None, now, false, 1);
+        } else {
+            let w = self.world.take().expect("the world's pace kept while a menu is shown");
+            (self.pace, self.backoff, self.raised, self.failed, self.trial, self.trial_wait) = (w.pace, w.backoff, w.raised, w.failed, w.trial, w.trial_wait);
+            self.changed = w.changed + now.duration_since(w.at);
+            self.settled = true;
+            PACE.store(self.pace, Ordering::Relaxed);
+            println!("play: field {field}: the world again after {:.1} s of a menu: pictures of one field in {} as before it, was {was}", now.duration_since(w.at).as_secs_f64(), self.pace);
         }
     }
 
@@ -1818,6 +1858,8 @@ fn fold(recent: &mut f64, ms: f64) {
 struct VBlank {
     adapter: u32,
     source: u32,
+    /// gdi32's D3DKMTWaitForVerticalBlankEvent, looked up when the wait is opened (`open`), not imported.
+    wait: unsafe extern "system" fn(*const WaitForVBlank) -> i32,
 }
 
 #[repr(C)]
@@ -1838,11 +1880,29 @@ struct WaitForVBlank {
 #[link(name = "gdi32")]
 unsafe extern "system" {
     fn D3DKMTOpenAdapterFromGdiDisplayName(p: *mut OpenAdapterFromName) -> i32;
-    fn D3DKMTWaitForVerticalBlankEvent(p: *const WaitForVBlank) -> i32;
 }
 
 impl VBlank {
     fn open(display: &str) -> Result<VBlank, String> {
+        // The wait is looked up in gdi32, not imported: Wine's gdi32 (Proton's too, up to 11.0) has no
+        // D3DKMTWaitForVerticalBlankEvent, and Wine's loader puts a stub in place of an import its DLL lacks, which ends the
+        // process at its first call (exception 0x80000100, not logged then: `crash.rs`). That first call came on the refreshes'
+        // thread as the game started on a display above 61 Hz (public issue #29: Proton 11 on a 120 Hz display; the Steam Deck
+        // at 60 Hz never waits for a vertical blank). Without the wait, each of the game's frames is shown as it is drawn, as at
+        // 60 Hz. UYA_NO_VBLANK: this PC's gdi32 taken as one without it (a check of what Wine runs, on Windows; as UYA_NO_NVIDIA
+        // stands in for a PC without an NVIDIA GPU).
+        use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        use windows::core::s;
+        let found = match std::env::var_os("UYA_NO_VBLANK") {
+            Some(_) => None,
+            // SAFETY: gdi32 is one of the executable's imports (its other calls), so it is loaded; the name is NUL-terminated.
+            None => unsafe { GetProcAddress(GetModuleHandleA(s!("gdi32.dll")).map_err(|e| format!("play: gdi32: {e}"))?, s!("D3DKMTWaitForVerticalBlankEvent")) },
+        };
+        let Some(found) = found else {
+            return Err(format!("play: {display}'s vertical blank: gdi32 has no D3DKMTWaitForVerticalBlankEvent (Wine's has none)"));
+        };
+        // SAFETY: D3DKMTWaitForVerticalBlankEvent's signature: one pointer to a D3DKMT_WAITFORVERTICALBLANKEVENT, an NTSTATUS back.
+        let wait = unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn(*const WaitForVBlank) -> i32>(found) };
         let mut name = [0u16; 32];
         let wide: Vec<u16> = display.encode_utf16().collect();
         if wide.is_empty() || wide.len() >= 32 {
@@ -1855,14 +1915,14 @@ impl VBlank {
         if status != 0 {
             return Err(format!("play: {display}: its adapter for the vertical blank: status {status:#x}"));
         }
-        Ok(VBlank { adapter: p.adapter, source: p.source })
+        Ok(VBlank { adapter: p.adapter, source: p.source, wait })
     }
 
     /// Returns at the display's next vertical blank.
     fn wait(&self) -> Result<(), String> {
         let w = WaitForVBlank { adapter: self.adapter, device: 0, source: self.source };
-        // SAFETY: the adapter and source come from `open`.
-        let status = unsafe { D3DKMTWaitForVerticalBlankEvent(&w) };
+        // SAFETY: the adapter and source come from `open`, the function from gdi32 there.
+        let status = unsafe { (self.wait)(&w) };
         if status != 0 {
             return Err(format!("play: the display's vertical blank: status {status:#x}"));
         }

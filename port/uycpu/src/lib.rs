@@ -100,13 +100,19 @@ pub struct Host {
     pub cam_speed: AtomicU32,
     pub aim: std::sync::atomic::AtomicBool,
     /// Pictures between the game's frames are drawn (`play`: a display above 61 Hz with the fields paced): the culls open the view
-    /// by `CULL_OPEN` at each side (`Cpu::cull_view`), so the camera between two frames sees what frame N's cull kept. Last in the
-    /// struct: the level libraries read the fields before it.
+    /// by `open` at each side (`Cpu::cull_view`), so the camera between two frames sees what frame N's cull kept.
     pub between: std::sync::atomic::AtomicBool,
+    /// The angle (radians, f32 bits) the culls open the view by at each side while `between`: at least `CULL_OPEN`, more while the
+    /// camera turns fast (port/uya `replay::Opening`, set between the game's fields). Last in the struct: the level libraries read
+    /// the fields before it.
+    pub open: AtomicU32,
 }
 
-/// The tangent of the angle the culls open the view by at each side while pictures between frames are drawn: 6 degrees.
-pub const CULL_OPEN: f32 = 0.1051;
+/// The least angle (radians) the culls open the view by at each side while pictures between frames are drawn: 6 degrees.
+pub const CULL_OPEN: f32 = 0.104_719_76;
+
+/// The most a view's half angle and its opening come to (`Cpu::open_tan`): 88 degrees, short of the pole.
+const OPENED_MOST: f32 = 1.535_889_7;
 
 /// The camera option of player 0 (camera_setting: 0 third person, 1 lock-strafe, 2 first person).
 pub const CAMERA_SETTING: u32 = 0x14_39F4;
@@ -252,11 +258,14 @@ impl Cpu {
         (f32::from_bits(w) * self.view_fov()).to_bits()
     }
 
-    /// A view tangent opened by `CULL_OPEN` (the tangent of its angle plus 6 degrees), kept below the angle's pole.
+    /// A view tangent `t` opened by the angle `open` (radians): the tangent of its angle plus `open`, the sum kept below the pole
+    /// (`OPENED_MOST`); `t` itself when `open` is 0.
     #[inline(always)]
-    pub fn open_tan(t: f32) -> f32 {
-        let t = t.clamp(-9.0, 9.0);
-        (t + CULL_OPEN) / (1.0 - t * CULL_OPEN)
+    pub fn open_tan(t: f32, open: f32) -> f32 {
+        if open == 0.0 {
+            return t;
+        }
+        (t.atan() + open).min(OPENED_MOST).tan()
     }
 
     fn between(&self) -> bool {
@@ -264,12 +273,13 @@ impl Cpu {
     }
 
     /// The quadword (h, v, 1/cos(atan h), 1/cos(atan v)) a cull loads from the view (+0xB0, or its copies), the tangents opened by
-    /// `CULL_OPEN` and the secants made from them while pictures between frames are drawn (`Host::between`); as it is otherwise.
+    /// `Host::open` and the secants made from them while pictures between frames are drawn (`Host::between`); as it is otherwise.
     pub fn open_view(&self, q: [u32; 4]) -> [u32; 4] {
         if !self.between() {
             return q;
         }
-        let (h, v) = (Self::open_tan(f32::from_bits(q[0])), Self::open_tan(f32::from_bits(q[1])));
+        let open = f32::from_bits(unsafe { &*self.host }.open.load(Ordering::Relaxed));
+        let (h, v) = (Self::open_tan(f32::from_bits(q[0]), open), Self::open_tan(f32::from_bits(q[1]), open));
         [h.to_bits(), v.to_bits(), (1.0 + h * h).sqrt().to_bits(), (1.0 + v * v).sqrt().to_bits()]
     }
 

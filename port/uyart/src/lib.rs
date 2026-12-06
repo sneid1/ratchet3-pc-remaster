@@ -122,6 +122,7 @@ pub static HOST: uycpu::Host = uycpu::Host {
     cam_speed: std::sync::atomic::AtomicU32::new(0x3f80_0000),
     aim: std::sync::atomic::AtomicBool::new(false),
     between: std::sync::atomic::AtomicBool::new(false),
+    open: std::sync::atomic::AtomicU32::new(uycpu::CULL_OPEN.to_bits()),
 };
 
 /// The screen's width over the original picture's at the same height (`uycpu::Host::view_k`): the view the game's code makes
@@ -131,14 +132,14 @@ pub fn set_view_k(k: f32) {
 }
 
 /// Whether pictures between the game's frames are drawn (`uycpu::Host::between`), set once when the presenter's mode is known: the
-/// culls open the view by `uycpu::CULL_OPEN` at each side while it is, so that a picture between two frames, which looks where the
-/// camera is between the two frames' cameras, sees what the cull made once for the newer frame kept (the player with a 480 Hz
-/// display: objects and enemies cut off at the screen's edge).
+/// culls open the view by `open` at each side while it is, so that a picture between two frames, which looks where the camera is
+/// between the two frames' cameras, sees what the cull made once for the newer frame kept (the player with a 480 Hz display:
+/// objects and enemies cut off at the screen's edge).
 pub fn set_between(on: bool) {
     HOST.between.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The tangent of the angle the culls open the view by (`uycpu::CULL_OPEN`).
+/// The least angle the culls open the view by (`uycpu::CULL_OPEN`).
 pub const CULL_OPEN: f32 = uycpu::CULL_OPEN;
 
 /// Whether the culls are opened (`set_between`).
@@ -146,9 +147,14 @@ pub fn between() -> bool {
     HOST.between.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// A view tangent opened as the culls open it while pictures between frames are drawn, as it is otherwise.
-pub fn open_tan(t: f32) -> f32 {
-    if between() { uycpu::Cpu::open_tan(t) } else { t }
+/// The angle (radians) the culls open the view by at each side from the next cull on while they are opened (`uycpu::Host::open`).
+pub fn set_open(a: f32) {
+    HOST.open.store(a.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The angle the culls open the view by now (`set_open`).
+pub fn open() -> f32 {
+    f32::from_bits(HOST.open.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// The screen's widening `set_view_k` set last.

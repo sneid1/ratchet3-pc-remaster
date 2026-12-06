@@ -232,8 +232,9 @@ const CUTSCENE_MODE: u32 = 2;
 /// without the stick's ramp. A pad plays with the player's own option, as the game does. When the device changes in play the
 /// hero's camera is set up for the other (`hero_mode`, hero_camera_set, as the game's options and quick select do). Where the
 /// game's follow camera runs instead (hero_camera_mode 0) the mouse turns that by angle too (`follow_turn`); in the hovership
-/// it turns the ship and tilts its aim, and the chase camera follows, as the right stick does (`hovership_turn`); in the car,
-/// where the right stick does nothing, it does nothing.
+/// it turns the ship and tilts its aim, and the chase camera follows, as the right stick does (`hovership_turn`); manning a
+/// plasma turret it turns and tilts the turret, its camera with it (`turret_turn`); in the car, where the right stick does
+/// nothing, it does nothing.
 ///
 /// The crosshair (the player, 16 November 2026: "set up the full correct crosshair per gun and view mode") is each gun's own:
 /// its update draws it (crosshair_colour, Veldin 0x4C7588, then reticle_marker_add 0x3F4D78) by its own test, so each gun shows
@@ -289,6 +290,17 @@ const FPS_PITCH_UP: u32 = 0x1A_61D8;
 /// whose code is the same: boarded by 0x3C9218, Tyhrranosis 0x3C91D8 sets hero_state 0x31, the hero's vehicle and camera type
 /// 0x1D) reads no right stick: its controls read the left stick's horizontal (0x1A6E40) and the buttons, and camera type 0x1D
 /// follows it by its speed alone. So the mouse has nothing to turn there, as a pad's right stick has not.
+///
+/// The plasma turret (moby class 0x1AD5, 6869: Marcadia's battle missions, level 4, Turret Command among them, and Kerwan Ranger
+/// Missions, level 26; its update is the same code on both, 0x3CF6C8 on 4, 0x3BCDB8 on 26). The hero mans it by stepping onto
+/// it: hero_state 0x31, the hero's vehicle the turret, the turret's state (moby +0x20, moby_set_state) 2 while he mans it, in which
+/// its update reads the pad. The two sticks' horizontals added (held within -1 to 1) push its yaw rate (its variables +0xC0;
+/// right negative), the verticals its pitch rate (+0xC4; up positive with UP/DOWN MOVEMENT NORMAL, the current camera setting's
+/// option applied, and in first person its LEFT/RIGHT MOVEMENT to the horizontal); each frame the rates are added to its yaw
+/// (moby +0xF8) and its pitch (+0xA0: radians, positive the barrel up, held within 30 degrees either way), then fall off. Its
+/// barrel and its camera are placed from that yaw and pitch, so the mouse turns them by angle there, the sticks at rest
+/// (`turret_turn`). The turrets exist only for their missions: a level without one running deletes them (moby_delete, Marcadia
+/// 0x445660: state -3).
 const HERO_STATE: u32 = 0x1A_71A4;
 const HERO_PILOTS: u32 = 0x31;
 const HERO_VEHICLE: u32 = 0x1A_65C0;
@@ -303,6 +315,10 @@ const HOVERSHIP_FLAT: u32 = 0x3BC;
 const HOVERSHIP_FORWARD: u32 = 0x2D0;
 const HOVERSHIP_SIDE: u32 = 0x2E0;
 const HOVERSHIP_UP: u32 = 0x2F0;
+const TURRET: u16 = 0x1AD5;
+const TURRET_STATE: u32 = 0x20;
+const TURRET_MANNED: u8 = 2;
+const TURRET_PITCH: u32 = 0xA0;
 /// hero_camera_set(mode), every story level's own copy (Veldin 0x510530), by its first words.
 const HERO_CAMERA_SET_SIG: [u32; 8] = [0x27bd_ffe0, 0xffb1_0008, 0xffb0_0000, 0x0080_882d, 0x1620_0023, 0xffbf_0010, 0x3c02_001a, 0x2403_0001];
 
@@ -467,26 +483,42 @@ fn wrap(a: f64) -> f64 {
     (a + PI).rem_euclid(TAU) - PI
 }
 
-/// The hovership the hero flies (`HOVERSHIP`), as its moby and its variables, or None while he flies none (on foot, or in the
-/// car, whose class is another).
-fn hovership(ram: &[u8]) -> Result<Option<(u32, u32)>, String> {
+/// The vehicle of class `class` the hero pilots, while `ready` holds of it, as its moby and its variables, or None while he pilots
+/// none (on foot) or another (the car beside the hovership; `what` names it in the errors).
+fn piloted(ram: &[u8], class: u16, ready: impl Fn(&[u8], u32) -> bool, what: &str) -> Result<Option<(u32, u32)>, String> {
     let inside = |a: u32| (0x10_0000..RAM as u32 - 0x400).contains(&a);
     let moby = rd32(ram, HERO_VEHICLE);
     if rd32(ram, HERO_STATE) != HERO_PILOTS || moby == 0 {
         return Ok(None);
     }
     if !inside(moby) {
-        return Err(format!("the mouse aims the hovership: the hero's vehicle is at {moby:#x}"));
+        return Err(format!("the mouse aims the {what}: the hero's vehicle is at {moby:#x}"));
     }
-    let class = u16::from_le_bytes([ram[(moby + MOBY_CLASS) as usize], ram[(moby + MOBY_CLASS) as usize + 1]]);
-    if class != HOVERSHIP || ram[(moby + MOBY_STATE) as usize] != HOVERSHIP_FLOWN {
+    if u16::from_le_bytes([ram[(moby + MOBY_CLASS) as usize], ram[(moby + MOBY_CLASS) as usize + 1]]) != class || !ready(ram, moby) {
         return Ok(None);
     }
     let vars = rd32(ram, moby + MOBY_VARS);
     if !inside(vars) {
-        return Err(format!("the mouse aims the hovership: the ship {moby:#x} holds no variables ({vars:#x})"));
+        return Err(format!("the mouse aims the {what}: its moby {moby:#x} holds no variables ({vars:#x})"));
     }
     Ok(Some((moby, vars)))
+}
+
+/// The hovership the hero flies (`HOVERSHIP`), as its moby and its variables, or None while he flies none.
+fn hovership(ram: &[u8]) -> Result<Option<(u32, u32)>, String> {
+    piloted(ram, HOVERSHIP, |ram, moby| ram[(moby + MOBY_STATE) as usize] == HOVERSHIP_FLOWN, "hovership")
+}
+
+/// The plasma turret the hero mans (`TURRET`), as its moby and its variables, or None while he mans none.
+fn turret(ram: &[u8]) -> Result<Option<(u32, u32)>, String> {
+    piloted(ram, TURRET, |ram, moby| ram[(moby + TURRET_STATE) as usize] == TURRET_MANNED, "plasma turret")
+}
+
+/// Turns the plasma turret by the mouse's motion `look`, by angle, as the sticks turn it by rate: right turns it right (its yaw),
+/// down tilts its barrel, and its camera with it, down (its pitch; the game holds that within its 30 degrees each frame).
+fn turret_turn(ram: &mut [u8], (moby, vars): (u32, u32), look: (f64, f64)) {
+    wrf(ram, moby + MOBY_YAW, wrap(rdf(ram, moby + MOBY_YAW) + mouse_yaw(look)));
+    wrf(ram, vars + TURRET_PITCH, rdf(ram, vars + TURRET_PITCH) - look.1 * MOUSE_RAD);
 }
 
 /// Turns the hovership by the mouse's motion `look`, by angle, as the right stick turns it by rate: right turns it right, its
@@ -661,6 +693,7 @@ pub(super) fn game(iso: &str, (presses, clicks, warps, mice): (&[(u64, u16, u64)
     // The first field the renderer is offered on the plain path's pace (`play::PACE`): one field in that many after the last it
     // took.
     let mut offer_from = 0u64;
+    let mut opening = crate::replay::Opening::new();
     // The image transfers into GS memory of the fields and frames the renderer did not get since the last it did, oldest first
     // (`Frame::uploads_before`): a level's load sends the GS what the space scene samples while the renderer takes few of its
     // fields (fast loading runs it unpaced).
@@ -812,15 +845,16 @@ pub(super) fn game(iso: &str, (presses, clicks, warps, mice): (&[(u64, u16, u64)
             let aim = aims(&m.ram[..RAM], &menus, kbm);
             // The quick-select ring held open: the mouse points at its slots (`input::RING_REACH`), not at the camera.
             i.ring = kbm && menus.game_mode(&m.ram[..RAM]) == Some(QUICK_RING);
-            let (mode, mut follow, mut ship) = (rd32(&m.ram, HERO_CAMERA_MODE), None, None);
+            let (mode, mut follow, mut ship, mut gun) = (rd32(&m.ram, HERO_CAMERA_MODE), None, None, None);
             let steers = aim && !i.ring && menus.in_play(&m.ram[..RAM]);
             if steers && mode == 0 {
                 let level = rd32(&m.ram, crate::LEVEL_CURRENT) as usize;
                 let g = levels.iter().find(|g| g.level == level).ok_or_else(|| format!("the mouse turns the follow camera: no globals for level {level}"))?;
                 follow = follow_block(&m.ram[..RAM], g.camera)?.map(|b| (g.camera, b));
                 ship = hovership(&m.ram[..RAM])?;
+                gun = turret(&m.ram[..RAM])?;
             }
-            i.direct = steers && (matches!(mode, 1 | 2) || follow.is_some() || ship.is_some());
+            i.direct = steers && (matches!(mode, 1 | 2) || follow.is_some() || ship.is_some() || gun.is_some());
             // The option read as lock-strafe for the mouse's free-look camera, unless the player's is first person (read as written).
             uyart::set_aim(aim && hero_mode(&m.ram[..RAM], true) == 1);
             let option = m.ram[CAMERA_SETTING as usize];
@@ -833,8 +867,10 @@ pub(super) fn game(iso: &str, (presses, clicks, warps, mice): (&[(u64, u16, u64)
             // The right stick's camera speed on the game's own option; the keyboard and mouse turn by the mouse's (`Camera`).
             uyart::set_camera_speed(if i.last == crate::input::Device::Keyboard { 1.0 } else { menus.settings.stick_speed() });
             // The mouse aim: the mouse turns the hero's camera itself (to the right for a move right, down for a move down): the
-            // follow camera's arm, the hovership, or the free-look camera's look.
-            if let (true, Some((gc, block))) = (i.look != (0.0, 0.0), follow.filter(|_| i.direct)) {
+            // plasma turret the hero mans, the follow camera's arm, the hovership, or the free-look camera's look.
+            if let (true, Some(gun)) = (i.look != (0.0, 0.0), gun.filter(|_| i.direct)) {
+                turret_turn(&mut m.ram[..RAM], gun, i.look);
+            } else if let (true, Some((gc, block))) = (i.look != (0.0, 0.0), follow.filter(|_| i.direct)) {
                 follow_turn(&mut m.ram[..RAM], gc, block, i.look);
             } else if let (true, Some(ship)) = (i.look != (0.0, 0.0), ship.filter(|_| i.direct)) {
                 hovership_turn(&mut m.ram[..RAM], ship, i.look);
@@ -1102,6 +1138,13 @@ pub(super) fn game(iso: &str, (presses, clicks, warps, mice): (&[(u64, u16, u64)
         pending.extend(uploads);
         let ee_ms = t.elapsed().as_secs_f64() * 1e3;
         crate::play::diag_fold(&crate::play::DIAG_GAME, ee_ms);
+        // The culls' opening for the frames to come, from the camera's turn, and the one the field's frame was culled with
+        // (`replay::Opening`).
+        let camera = match rd32(&m.ram, crate::LEVEL_CURRENT) {
+            0 | u32::MAX => None,
+            level => levels.iter().find(|g| g.level as u32 == level).and_then(|g| crate::native::camera_in(&m.ram[..RAM], g.view_camera, g.tangents).ok()),
+        };
+        let cull_open = opening.field(f, out.kicked, camera);
         ns[1] += t.elapsed().as_nanos() as u64;
         let lines = menus.lines(&m.ram[..RAM]);
         let tab_bar = menus.tab_bar(&m.ram[..RAM]);
@@ -1246,7 +1289,7 @@ pub(super) fn game(iso: &str, (presses, clicks, warps, mice): (&[(u64, u16, u64)
                 }
                 let ram = std::mem::replace(&mut before, now);
                 let prompts = input.lock().expect("input lock").prompts();
-                let msg = Msg::Field(Frame { field: f, at, ram, jobs, earlier: earlier.take().map(|k| (k, boot.clone())), read_back: std::mem::take(&mut read_back), uploads_before: std::mem::take(&mut pending), uploads: own, front_end: m.front_end(), prompts, menu, lines, pointer: pointer.at, bindings: menus.bindings });
+                let msg = Msg::Field(Frame { field: f, at, ram, jobs, earlier: earlier.take().map(|k| (k, boot.clone())), read_back: std::mem::take(&mut read_back), uploads_before: std::mem::take(&mut pending), uploads: own, front_end: m.front_end(), prompts, menu, lines, pointer: pointer.at, bindings: menus.bindings, open: cull_open });
                 let pace = u64::from(crate::play::PACE.load(Ordering::Relaxed));
                 if !settle {
                     // A field off the pace goes the way of one the renderer was too busy for (its read-back walked on the read-back

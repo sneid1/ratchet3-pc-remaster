@@ -34,6 +34,11 @@ impl TexName {
         format!("{:x}-{:x}-{:08x}", self.tex0, self.clut, self.bits)
     }
 
+    /// The image half of the name (`tex0`), the same whatever palette draws the image (`eedraw`'s HUD digits).
+    pub(crate) fn image(&self) -> u64 {
+        self.tex0
+    }
+
     /// The name of a pack file `<tex0>-<clut>-<bits>.png` (PCSX2's scanf of `%llx-%llx-%08x.`: up to 16, 16 and 8 hex digits,
     /// bit 14 of the bits, the old TCC flag, cleared as PCSX2 clears it); None for any other file.
     fn of_file(file: &str) -> Option<TexName> {

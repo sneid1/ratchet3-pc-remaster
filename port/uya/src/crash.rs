@@ -28,10 +28,23 @@ unsafe extern "system" fn handler(e: *mut windows::Win32::System::Diagnostics::D
     // SAFETY: the system passes a valid record for the exception being raised.
     let r = unsafe { &*(*e).ExceptionRecord };
     let code = r.ExceptionCode.0 as u32;
-    // Access violation, illegal instruction, stack buffer overrun, heap corruption: never handled by the game.
-    if matches!(code, 0xC000_0005 | 0xC000_001D | 0xC000_0409 | 0xC000_0374) && SEEN.fetch_add(1, Ordering::Relaxed) < 3 {
+    // Access violation, illegal instruction, stack buffer overrun, heap corruption, and under Wine a call to a function a DLL of
+    // Wine's lacks (its loader's stub, EXCEPTION_WINE_STUB, the process's end: the refreshes' thread's first wait ended the game
+    // on Proton with nothing in play.log, public issue #29): never handled by the game.
+    if matches!(code, 0xC000_0005 | 0xC000_001D | 0xC000_0409 | 0xC000_0374 | 0x8000_0100) && SEEN.fetch_add(1, Ordering::Relaxed) < 3 {
         let what = match (code, r.NumberParameters) {
             (0xC000_0005, n) if n >= 2 => format!(", {} {:#x}", ["reading", "writing", "?", "?", "?", "?", "?", "?", "executing"][r.ExceptionInformation[0].min(8)], r.ExceptionInformation[1]),
+            // Wine's stub: the DLL's name and the function's (or its ordinal, below 0x10000), C strings of the image it was
+            // imported by.
+            (0x8000_0100, n) if n >= 2 => {
+                // SAFETY: Wine's loader passes the DLL's NUL-terminated name, and the function's name unless it is an ordinal.
+                let dll = unsafe { std::ffi::CStr::from_ptr(r.ExceptionInformation[0] as *const std::ffi::c_char) }.to_string_lossy();
+                let f = match r.ExceptionInformation[1] {
+                    o if o < 0x1_0000 => format!("#{o}"),
+                    p => unsafe { std::ffi::CStr::from_ptr(p as *const std::ffi::c_char) }.to_string_lossy().into_owned(),
+                };
+                format!(", a call to {dll}.{f}, which Wine does not have")
+            }
             _ => String::new(),
         };
         let thread = std::thread::current().name().map(str::to_string).unwrap_or_else(|| "a thread not the game's".into());

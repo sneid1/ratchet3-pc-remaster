@@ -918,9 +918,9 @@ pub struct Replay {
 impl Replay {
     /// Whether a picture between the frame before and this one can be drawn (both drew the world, one field apart, no cut).
     pub fn between(&self) -> bool {
-        // The culls opened the view by `uyart::CULL_OPEN` at each side for the camera between the two (`uyart::set_between`): a camera
-        // that turned more than that (a fast mouse, the stick at its fastest, a gap of several fields) sees what frame N's culls
-        // dropped, so its frame is shown as it was drawn.
+        // The culls opened the view by `Camera::open` at each side for the camera between the two (`uyart::set_between`, `Opening`):
+        // a camera that turned more than that (faster than the turn of the fields before it, a gap of several fields) sees what frame
+        // N's culls dropped, so its frame is shown as it was drawn.
         self.prev.as_ref().is_some_and(|prev| turned_within_cull(prev, &self.cam))
     }
 
@@ -1009,20 +1009,89 @@ impl Replay {
 }
 
 /// Whether the view of camera `a` (the frame before's) lies within what camera `b`'s culls kept: each of `a`'s four corner rays,
-/// (+-h, +-v, 1) on its right, up and forward, seen from `b` within `b`'s tangents opened by `uyart::CULL_OPEN`
-/// (`uycpu::Cpu::open_tan`, as the culls open them). Forward and up each within the opening's angle is not enough: a roll turns
-/// the corners about forward, and at 32:9 (h 1.709, v 0.4805, opened v 0.6167) a roll of 4.7 degrees takes a corner past the
-/// opened v.
+/// (+-h, +-v, 1) on its right, up and forward, seen from `b` within `b`'s tangents opened by `b.open` (`uycpu::Cpu::open_tan`, as
+/// the culls open them). Forward and up each within the opening's angle is not enough: a roll turns the corners about forward,
+/// and at 32:9 (h 1.709, v 0.4805, v opened 6 degrees 0.6167) a roll of 4.7 degrees takes a corner past the opened v.
 fn turned_within_cull(a: &Camera, b: &Camera) -> bool {
+    let (h, v) = (uyart::Cpu::open_tan(b.tan[0], b.open), uyart::Cpu::open_tan(b.tan[1], b.open));
+    corners_seen(a, b).iter().all(|&(x, y, z)| z > 0.0 && x.abs() <= h * z && y.abs() <= v * z)
+}
+
+/// `a`'s four corner rays seen from `b`: each one's (right, up, forward) on `b`'s rows.
+fn corners_seen(a: &Camera, b: &Camera) -> [(f32, f32, f32); 4] {
     let dot = |x: [f32; 3], y: [f32; 3]| x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
     let cross = |x: [f32; 3], y: [f32; 3]| [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
     let (ra, rb) = (cross(a.forward, a.up), cross(b.forward, b.up));
-    let (h, v) = (uyart::Cpu::open_tan(b.tan[0]), uyart::Cpu::open_tan(b.tan[1]));
-    [(1.0f32, 1.0f32), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)].iter().all(|&(sx, sy)| {
+    [(1.0f32, 1.0f32), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)].map(|(sx, sy)| {
         let ray: [f32; 3] = std::array::from_fn(|i| a.forward[i] + sx * a.tan[0] * ra[i] + sy * a.tan[1] * a.up[i]);
-        let z = dot(ray, b.forward);
-        z > 0.0 && dot(ray, rb).abs() <= h * z && dot(ray, b.up).abs() <= v * z
+        (dot(ray, rb), dot(ray, b.up), dot(ray, b.forward))
     })
+}
+
+/// The least angle (radians) `b`'s culls must open its view by for `a`'s view to lie within it (`turned_within_cull`): how far
+/// past `b`'s half angles, across and up, `a`'s corner rays are; infinite when one is not ahead of `b`.
+fn opening_needed(a: &Camera, b: &Camera) -> f32 {
+    let (h, v) = (b.tan[0].atan(), b.tan[1].atan());
+    corners_seen(a, b).iter().fold(0.0f32, |most, &(x, y, z)| match z > 0.0 {
+        true => most.max((x.abs() / z).atan() - h).max((y.abs() / z).atan() - v),
+        false => f32::INFINITY,
+    })
+}
+
+/// The most the culls open the view by while the camera turns (`Opening`): 30 degrees at each side. A turn of more in a frame (1800
+/// degrees a second) shows its frame as it was drawn.
+const OPEN_MOST: f32 = 0.523_598_8;
+
+/// The fields whose turns the culls' opening covers (`Opening`).
+const OPEN_FIELDS: usize = 4;
+
+/// The culls' opening while pictures between frames are drawn (`uyart::set_open`), set on the game thread at each field's end:
+/// `uyart::CULL_OPEN` past the most the camera turned in a field over the last `OPEN_FIELDS` (`opening_needed`, a cut not
+/// counted: `same_shot`), at most `OPEN_MOST`. The culls run between the kick of one frame's lists and the next's ("the chain, the
+/// cull for the next frame, the wait for the vertical blank": `uyart::hw`'s kick), so the camera at a field's end is the next
+/// frame's, whose culls have run: the opening covers the frame after it, whose turn the turn before it foretells (a steady turn
+/// exactly; a turn that grows by up to `CULL_OPEN` in a frame within it, and the field a game that draws every other field turns
+/// in within the fields it covers). Each frame's culls ran with the least opening in effect from the field of the kick before
+/// its own to its own (`low`): its camera's `open`, which `Replay::between` checks the frame before's view against.
+///
+/// The player with a 360 Hz display (public issue #30, v0.4.3): with the culls opened 6 degrees, a mouse turning 8.6 and 14.3
+/// degrees a frame turned past them in every frame, which then showed as drawn, the camera moving 60 times a second.
+pub(crate) struct Opening {
+    /// The camera at the last field's end (none: no level's camera set), and the openings the last fields' turns need.
+    last: Option<Camera>,
+    turns: [f32; OPEN_FIELDS],
+    /// The least opening in effect since the field of the last kick, that field's included.
+    low: f32,
+}
+
+impl Opening {
+    pub(crate) fn new() -> Opening {
+        Opening { last: None, turns: [0.0; OPEN_FIELDS], low: uyart::CULL_OPEN }
+    }
+
+    /// At field `field`'s end, `kicked` whether it kicked a frame, `camera` the level's camera in RAM now (None: none set): the
+    /// opening the culls of the frames to come open by, set (`uyart::set_open`). Returns the opening the culls of the field's frame
+    /// ran with (0 while the culls are not opened: `uyart::between`).
+    pub(crate) fn field(&mut self, field: u64, kicked: bool, camera: Option<Camera>) -> f32 {
+        if !uyart::between() {
+            return 0.0;
+        }
+        let ran = uyart::open();
+        self.low = self.low.min(ran);
+        let frame = self.low;
+        if kicked {
+            self.low = ran;
+        }
+        let turn = match (&self.last, &camera) {
+            (Some(a), Some(b)) if same_shot(a, b, 1) => opening_needed(a, b),
+            _ => 0.0,
+        };
+        self.turns[field as usize % OPEN_FIELDS] = turn;
+        self.last = camera;
+        let most = self.turns.iter().fold(0.0f32, |m, &t| m.max(t));
+        uyart::set_open((most + uyart::CULL_OPEN).min(OPEN_MOST));
+        frame
+    }
 }
 
 /// The most a camera moves in one field that is still the same shot: farther, or turned more, is a cut (a cutscene's next shot,
@@ -1059,5 +1128,5 @@ pub(crate) fn between(a: &Camera, b: &Camera, t: f32) -> Camera {
     let up = mix3(a.up, b.up);
     let d = up[0] * forward[0] + up[1] * forward[1] + up[2] * forward[2];
     let up = norm([up[0] - d * forward[0], up[1] - d * forward[1], up[2] - d * forward[2]]);
-    Camera { eye: mix3(a.eye, b.eye), forward, up, tan: [mix(a.tan[0], b.tan[0]), mix(a.tan[1], b.tan[1])], k: b.k }
+    Camera { eye: mix3(a.eye, b.eye), forward, up, tan: [mix(a.tan[0], b.tan[0]), mix(a.tan[1], b.tan[1])], k: b.k, open: b.open }
 }

@@ -1522,25 +1522,33 @@ impl Materials {
     pub fn push(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, t: &uyafmt::core::Texture, others: &mut [&mut Materials]) -> Result<u32, String> {
         let (hd, rift, later) = crate::texnames::replacements(device, queue, t)?;
         let light = crate::texnames::light(t)?;
-        Ok(self.add(device, queue, t, hd, rift, later, light, others))
+        Ok(self.add((Materials::view(device, queue, t), t.levels.len()), t, hd, rift, later, light, others))
+    }
+
+    /// `push` with `finer` (`t` drawn at a multiple of its resolution, one level: `eedraw::sharp`) drawn in place of `t`'s own
+    /// texels; `t`'s size, name and replacements are the texture's (eedraw's HUD digits).
+    pub fn push_finer(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, t: &uyafmt::core::Texture, finer: &uyafmt::core::Texture, others: &mut [&mut Materials]) -> Result<u32, String> {
+        let (hd, rift, later) = crate::texnames::replacements(device, queue, t)?;
+        let light = crate::texnames::light(t)?;
+        Ok(self.add((Materials::view(device, queue, finer), finer.levels.len()), t, hd, rift, later, light, others))
     }
 
     /// Adds a texture the port made (no GS texels, so no pack name: the prompt icons' atlas, the vector font's), shared with
     /// `others`; returns its index.
     pub fn push_made(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, t: &uyafmt::core::Texture, others: &mut [&mut Materials]) -> u32 {
-        self.add(device, queue, t, None, None, false, [0.0; 2], others)
+        self.add((Materials::view(device, queue, t), t.levels.len()), t, None, None, false, [0.0; 2], others)
     }
 
+    /// Adds `view` (and its mip levels) as texture `t`.
     #[allow(clippy::too_many_arguments)]
-    fn add(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, t: &uyafmt::core::Texture, hd: Option<crate::texnames::HdView>, rift: Option<crate::texnames::RiftMat>, later: bool, light: [f32; 2], others: &mut [&mut Materials]) -> u32 {
-        let view = Materials::view(device, queue, t);
+    fn add(&mut self, (view, levels): (wgpu::TextureView, usize), t: &uyafmt::core::Texture, hd: Option<crate::texnames::HdView>, rift: Option<crate::texnames::RiftMat>, later: bool, light: [f32; 2], others: &mut [&mut Materials]) -> u32 {
         let alpha = [Self::min_alpha(t), hd.as_ref().map_or(0, |h| h.min_alpha)];
         let hd = hd.map(|h| (h.view, h.levels));
         // A texture that cannot be named (`texnames::name`'s error, which `texnames::hd` counts) is unnamed here.
         let name = crate::texnames::name(t).ok().flatten();
         for m in others.iter_mut() {
             m.views.push(view.clone());
-            m.levels.push(t.levels.len());
+            m.levels.push(levels);
             m.alpha_min.push(alpha);
             m.sizes.push((t.width, t.height));
             m.hd.push(hd.clone());
@@ -1552,7 +1560,7 @@ impl Materials {
             }
         }
         self.views.push(view);
-        self.levels.push(t.levels.len());
+        self.levels.push(levels);
         self.alpha_min.push(alpha);
         self.sizes.push((t.width, t.height));
         self.hd.push(hd);
@@ -2186,10 +2194,9 @@ impl Shrubs {
         // offset from the eye. A triangle wholly outside one is clipped whole and draws no pixel.
         let (f, u) = (cam.forward, cam.up);
         let r = [f[1] * u[2] - f[2] * u[1], f[2] * u[0] - f[0] * u[2], f[0] * u[1] - f[1] * u[0]];
-        // Opened as the game's culls are (`uyart::open_tan`, with the pictures between frames): they look where the camera is between
-        // this frame's and the one before.
-        let open = uyart::open_tan;
-        let (th, tv) = (open(cam.tan[0]), open(cam.tan[1]));
+        // Opened as the game's culls for the frame were (`Camera::open`, with the pictures between frames): they look where the camera
+        // is between this frame's and the one before.
+        let (th, tv) = (uyart::Cpu::open_tan(cam.tan[0], cam.open), uyart::Cpu::open_tan(cam.tan[1], cam.open));
         let planes = [(1.0, r, th), (-1.0, r, th), (1.0, u, tv), (-1.0, u, tv)].map(|(s, axis, t)| {
             let n = [0, 1, 2].map(|k| f[k] - s * axis[k] / t);
             (n, dot(n, n).sqrt())

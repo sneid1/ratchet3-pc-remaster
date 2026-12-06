@@ -126,7 +126,8 @@ fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 
 /// The game's render camera: the eye, the forward and up rows, the half-angle tangents across and up, and how much wider than the
 /// game's own view it is drawn (`k`, PLAN 4.2: the screen's width over the original picture's at its height; 1.0 at the
-/// original shape).
+/// original shape); the angle (radians) the culls that made its frame opened the view by at each side (`uycpu::Host::open`,
+/// `replay::Opening`; 0 where they did not: the plain path, a screen).
 #[derive(Clone, Copy)]
 pub struct Camera {
     pub eye: [f32; 3],
@@ -134,6 +135,7 @@ pub struct Camera {
     pub up: [f32; 3],
     pub tan: [f32; 2],
     pub k: f32,
+    pub open: f32,
 }
 
 /// The camera at `g.view_camera` in `ram`. The tangents are the ones the game's view is made with: view_projection_setup's
@@ -142,17 +144,23 @@ pub struct Camera {
 /// (`uycpu::Cpu::widen`, `fov`; h and v themselves at the original shape and view, so the dumps made then redraw as before).
 /// `k` is the copy's shape over the game's own (h over v as the game wrote them): the screen's widening alone.
 fn camera(ram: &[u8], level: u32, g: &Globals) -> Result<Camera, String> {
-    let (eye, forward, up) = (v3(ram, g.view_camera - 0x20), v3(ram, g.view_camera), v3(ram, g.view_camera + 0x20));
-    let tan = [f32_at(ram, g.tangents + 0x210), f32_at(ram, g.tangents + 0x214)];
-    let k = tan[0] / f32_at(ram, g.tangents) / (tan[1] / f32_at(ram, g.tangents + 4));
+    camera_in(ram, g.view_camera, g.tangents).map_err(|e| format!("native: level {level} {e}"))
+}
+
+/// The camera at `view_camera` with the view's tangents at `tangents` (a level's globals: `camera`), its culls' opening 0 (the
+/// frame's own is set where the frame is drawn, `Native::cull_open`); or why it is not set.
+pub(crate) fn camera_in(ram: &[u8], view_camera: u32, tangents: u32) -> Result<Camera, String> {
+    let (eye, forward, up) = (v3(ram, view_camera - 0x20), v3(ram, view_camera), v3(ram, view_camera + 0x20));
+    let tan = [f32_at(ram, tangents + 0x210), f32_at(ram, tangents + 0x214)];
+    let k = tan[0] / f32_at(ram, tangents) / (tan[1] / f32_at(ram, tangents + 4));
     let len = |a: [f32; 3]| dot(a, a).sqrt();
     if !(eye.iter().chain(&forward).chain(&up).all(|x| x.is_finite()) && (len(forward) - 1.0).abs() < 0.01 && (len(up) - 1.0).abs() < 0.01 && tan[0] > 0.0 && tan[1] > 0.0) {
-        return Err(format!("native: level {level} camera is not set (eye {eye:?}, forward {forward:?}, up {up:?}, tangents {tan:?})"));
+        return Err(format!("camera is not set (eye {eye:?}, forward {forward:?}, up {up:?}, tangents {tan:?})"));
     }
     if !(k.is_finite() && k > 0.0) {
-        return Err(format!("native: level {level} view widened by {k} (tangent {} as made, {} as set)", tan[0], f32_at(ram, g.tangents)));
+        return Err(format!("view widened by {k} (tangent {} as made, {} as set)", tan[0], f32_at(ram, tangents)));
     }
-    Ok(Camera { eye, forward, up, tan, k })
+    Ok(Camera { eye, forward, up, tan, k, open: 0.0 })
 }
 
 /// The terrain the level draws this frame (`Draw::terrain`): a front end screen's when the level's terrain is the screen's layout
@@ -181,13 +189,13 @@ fn camera_at_rest(ram: &[u8], level: u32, g: &Globals) -> Result<Camera, String>
     let tan = [f32_at(ram, g.tangents + 0x210), f32_at(ram, g.tangents + 0x214)];
     if tan == [0.0, 0.0] && [f32_at(ram, g.tangents), f32_at(ram, g.tangents + 4)] == [0.0, 0.0] {
         let k = uyart::view_k();
-        return Ok(Camera { eye: [0.0; 3], forward: [1.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], tan: [0.62 * k, 0.4805], k });
+        return Ok(Camera { eye: [0.0; 3], forward: [1.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], tan: [0.62 * k, 0.4805], k, open: 0.0 });
     }
     let k = tan[0] / f32_at(ram, g.tangents) / (tan[1] / f32_at(ram, g.tangents + 4));
     if !(tan[0] > 0.0 && tan[1] > 0.0 && k.is_finite() && k > 0.0) {
         return Err(format!("native: level {level}: a frame with no world and no view set (tangents {tan:?}, widening {k})"));
     }
-    Ok(Camera { eye: [0.0; 3], forward: [1.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], tan, k })
+    Ok(Camera { eye: [0.0; 3], forward: [1.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], tan, k, open: 0.0 })
 }
 
 /// The width of a picture `height` pixels high whose view is `k` times as wide as the PS2 view's aspect (horizontal over vertical
@@ -815,6 +823,8 @@ pub struct Native {
     pub quiet: bool,
     /// The device whose button prompts the pictures show and the icons (`prompts.rs`; None: the game's own glyphs).
     pub prompts: Option<crate::prompts::Look>,
+    /// The angle the culls that made the next frame opened the view by (`play`'s frame, `replay::Opening`), its camera's `open`.
+    pub cull_open: f32,
     device: wgpu::Device,
     queue: wgpu::Queue,
     /// The pixels that pass the alpha test (colour and depth) and those that fail it (colour only).
@@ -1198,7 +1208,7 @@ impl Native {
         println!("native: ray tracing: {}", if rays { "hardware ray queries (EXPERIMENTAL_RAY_QUERY)" } else { "none on this GPU" });
         println!("native: pipelines made in {:.0} ms", made.elapsed().as_secs_f64() * 1000.0);
         let lighting = std::sync::Arc::new(crate::lighting::Lighting::new(&device, &terrain, &view_layout, &mat_layout, blend, DEPTH));
-        Ok(Native { no_view: false, drew_world: false, world_gap: 0, world_last: String::new(), world_since: None, gsm: crate::gsmem::GsMemory::new(), broken: None, instance, adapter, quiet: false, prompts: None, device, queue, pass, fail, cover, objects, shadow_pipes, view_layout, mat_layout, size: (width, height), k: 1.0, iso: iso.to_string(), globals, pool: std::sync::Arc::new(Pool::new(POOL_THREADS)?), fx_micro, boot, level: None, reload_level: false, walker: Some(walker), ao, lighting, sky_pipes, reflections, shafts, light_shadows, rt, ee_spare: Vec::new(), moby_spare: Vec::new(), moby_prev_spare: Vec::new(), moby_lit_spare: Vec::new(), fx_spare: Vec::new(), fx_prev_spare: Vec::new(), fx_lit_spare: Vec::new(), fx_draw_spare: Vec::new(), light_spare: Vec::new(), moby_draw_spare: Vec::new(), run_spare: Vec::new(), rec_spare: Vec::new(), rec_cap: 0, shrub_spare: (Vec::new(), Vec::new()), sets: (0..SETS).map(|_| FrameSet::default()).collect(), ee_vert_spare: Vec::new(), water_spare: Vec::new(), replays: false, defer_world: false, outbox: Outbox::default(), raster: None, dlss_skipped: false, replay: None, set_held: None, depth: None, last_stale: None, last_world: None, dlss_offered: dlss_support.super_resolution_supported, dlss_sdk: None, dlss_pipes, upscaler: None, screen_tex: None, said: Default::default(), gpu_passes: crate::gpu_profile::Profiler::new("frames"), held_main: None })
+        Ok(Native { no_view: false, drew_world: false, world_gap: 0, world_last: String::new(), world_since: None, gsm: crate::gsmem::GsMemory::new(), broken: None, instance, adapter, quiet: false, prompts: None, cull_open: 0.0, device, queue, pass, fail, cover, objects, shadow_pipes, view_layout, mat_layout, size: (width, height), k: 1.0, iso: iso.to_string(), globals, pool: std::sync::Arc::new(Pool::new(POOL_THREADS)?), fx_micro, boot, level: None, reload_level: false, walker: Some(walker), ao, lighting, sky_pipes, reflections, shafts, light_shadows, rt, ee_spare: Vec::new(), moby_spare: Vec::new(), moby_prev_spare: Vec::new(), moby_lit_spare: Vec::new(), fx_spare: Vec::new(), fx_prev_spare: Vec::new(), fx_lit_spare: Vec::new(), fx_draw_spare: Vec::new(), light_spare: Vec::new(), moby_draw_spare: Vec::new(), run_spare: Vec::new(), rec_spare: Vec::new(), rec_cap: 0, shrub_spare: (Vec::new(), Vec::new()), sets: (0..SETS).map(|_| FrameSet::default()).collect(), ee_vert_spare: Vec::new(), water_spare: Vec::new(), replays: false, defer_world: false, outbox: Outbox::default(), raster: None, dlss_skipped: false, replay: None, set_held: None, depth: None, last_stale: None, last_world: None, dlss_offered: dlss_support.super_resolution_supported, dlss_sdk: None, dlss_pipes, upscaler: None, screen_tex: None, said: Default::default(), gpu_passes: crate::gpu_profile::Profiler::new("frames"), held_main: None })
     }
 
     /// Level `level`'s scene on the GPU: its vertices and indices, each terrain texture with its mip levels, and per GS register
@@ -1623,13 +1633,14 @@ impl Native {
         // A level's frames before its code sets the camera (the fade in after its load): the view at rest (`camera_at_rest`),
         // and no world drawn (`no_view`).
         (self.no_view, self.drew_world) = (false, false);
-        let cam = match self.camera(ram, level) {
+        let mut cam = match self.camera(ram, level) {
             Ok(c) => c,
             Err(_) => {
                 self.no_view = true;
                 camera_at_rest(ram, level, self.globals(level)?)?
             }
         };
+        cam.open = self.cull_open;
         let g = *self.globals(level)?;
         // The picture at the shape the game's view was made at this frame (PLAN 4.2; `reshape`).
         self.k = cam.k;
@@ -1948,7 +1959,7 @@ impl Native {
         self.k = k;
         // The view at the picture's shape; the PS2's frame spans tangents 0.62 and 0.4805.
         let tan = if fill { [0.62, 0.4805 / k] } else { [0.62 * k, 0.4805] };
-        let cam = Camera { eye: [0.0; 3], forward: [1.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], tan, k: if fill { 1.0 } else { k } };
+        let cam = Camera { eye: [0.0; 3], forward: [1.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], tan, k: if fill { 1.0 } else { k }, open: 0.0 };
         let proj = crate::effects::Projection::at_rest(&cam, [0.62, 0.4805]);
         // No fog (F 255 at every depth).
         let fog = uyafmt::gameplay::Fog { colour: [0; 3], near: 1.0, far: 2.0, near_f: 255.0, far_f: 255.0 };

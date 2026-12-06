@@ -586,20 +586,24 @@ pub fn replay(a: &[String]) -> Result<(), String> {
     let off = tail(&mut e, &mut h, &mut wav)?;
     check("commands 0x50 0x64 0x10: the reverb's tail after a stream is let go", dry == 0 && wet > 0 && off == 0, format!("no reverb {dry}, hall at depth 0x3000 {wet}, depth moved to 0 {off}"));
     // 0x51 reserves the work area of studio B (switching the hall off): a hall (a larger area) is refused and the core stays in
-    // mode 0, where a depth is an error (the chip would return its work area's stale words); a studio B is not refused.
+    // mode 0 with the hall's depth (989snd applies it after the refusal), so it returns the last 8 words the hall left in its work
+    // area, in turn at 24 kHz: 16 samples of the mix over and over, the stream's own effect send not heard. A studio B is not
+    // refused.
     one(&mut e, &mut h, 0x51, &[2, 3])?;
     let before = e.reverb.refused;
-    let off = e.call(&mut h, 0x123456, 0x4d, &batch(&[(0x50, &[2, 5, 0x3000, 0, 0])]));
+    let taken = e.call(&mut h, 0x123456, 0x4d, &batch(&[(0x50, &[2, 5, 0x3000, 0, 0])])).map(|_| ());
     let refused = e.reverb.refused - before;
     run(&mut e, &mut wav, 4);
-    let silent = tail(&mut e, &mut h, &mut wav)?;
+    let ring = tail(&mut e, &mut h, &mut wav)?;
+    let last = &wav[wav.len() - 8010..];
+    let periodic = last.iter().zip(&last[16..]).all(|(a, b)| a == b);
     one(&mut e, &mut h, 0x50, &[2, 3, 0x3000, 0, 0])?;
     run(&mut e, &mut wav, 4);
     let fits = tail(&mut e, &mut h, &mut wav)?;
     check(
-        "command 0x51: a mode over the reserved work area is refused",
-        refused == 1 && off.is_err() && silent == 0 && e.reverb.refused == before + 1 && fits > 0,
-        format!("hall after reserving studio B: refused {refused}, {}, tail {silent}; studio B {fits}", off.err().unwrap_or_else(|| "no error".into())),
+        "command 0x51: a mode over the reserved work area is refused, its depth taken in mode 0",
+        refused == 1 && taken.is_ok() && ring > 0 && periodic && e.reverb.refused == before + 1 && fits > 0,
+        format!("hall after reserving studio B: refused {refused}, {taken:?}, mode 0's return peak {ring}, repeating every 16 samples {periodic}; studio B {fits}"),
     );
     one(&mut e, &mut h, 0x34, &[])?;
     if let Some(p) = wav_path {

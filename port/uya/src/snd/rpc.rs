@@ -482,12 +482,15 @@ impl Engine {
                 0
             }
             0x50 => {
+                let refused = self.reverb.refused;
                 self.reverb.set(w(0), w(1), w(2) as i32, w(3), w(4))?;
-                println!("sound: tick {}: reverb mode {} on cores {:#x}, depth {:#x}, delay {}, feedback {}", self.ticks, w(1), w(0), w(2) as i16, w(3), w(4));
+                let note = if self.reverb.refused > refused { " (the mode refused: its work area is over the one reserved; the depth on the mode the core has)" } else { "" };
+                println!("sound: tick {}: reverb mode {} on cores {:#x}, depth {:#x}, delay {}, feedback {}{note}", self.ticks, w(1), w(0), w(2) as i16, w(3), w(4));
                 0
             }
             0x51 => {
                 self.reverb.reserve(w(0), w(1));
+                println!("sound: tick {}: reverb work area of mode {} reserved on cores {:#x}", self.ticks, w(1), w(0));
                 0
             }
             0x64 => {

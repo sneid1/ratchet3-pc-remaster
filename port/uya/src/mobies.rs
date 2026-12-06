@@ -18,7 +18,7 @@
 //!   and 11 A, as the trace shows.
 //! - the mesh is the class mesh whose packet A the ref names: the class's RAM address is the core's RAM base (func_L01_00428750
 //!   loads it at +0x60 from its level-buffer struct, `levelcode::LevelGlobals::core`) plus the class record's core offset, and
-//!   the packet is at the class plus `Mesh::a_at`; or a mesh of the hero's armor (the WAD5 entry at `armor_entry`, its block at
+//!   the packet is at the class plus `Mesh::a_at`; or a mesh of the hero's armor (the WAD5 entry `hero_entry` names, its block at
 //!   the address `armor_buffer` holds) or of the wrench (WAD5 entry 31, its block at the address `wrench_block` holds), whose
 //!   texture setups name slots through the level's remap bytes and the slots are the entry's images (`moby::armor_entry`); or a
 //!   class of the SCENE record the cutscene loader has unpacked (record `[scene_index]` at `[scene_base]`, `scene::load`: a setup
@@ -1714,6 +1714,25 @@ const WRENCH_ENTRY: u32 = 31;
 /// The armor entry variable's value while no armor is loaded (a level's first frames).
 const NO_ARMOR: u32 = u32::MAX;
 
+/// The byte holding the skin the hero wears (0: none; a skin is an armor WAD entry: the R&C1 skin a Ratchet & Clank save
+/// unlocks at the vendor is entry 5), at the same main-program address in every level and both front ends (level 8's getter at
+/// 0x4EA6F8: `lui $v1, 0x14`, `lbu $v0, 0x27AB($v1)`).
+const SKIN_WORN: usize = 0x14_27AB;
+
+/// The armor WAD entry whose block the hero's armor buffer holds (`armor_entry` and `skin_worn` in `ram`). The game's armor load
+/// (level 8's func_404F58, each level's copy) loads the skin's block in place of the entry it is given when a skin is worn, but
+/// the variable `armor_entry` keeps the entry it was given: armor_worn (0x1426A0) after a level's load and after the check that
+/// loads the armor again when the variable is not armor_worn (level 8's 0x4B43DC and 0x4B4A68). Only the vendor, giving the
+/// skin's own entry, leaves the variable naming the skin, until the next level. Read from the variable alone, a skin worn into
+/// a level was looked up as the armor under it: of the R&C1 skin's 60 runs on Aquatos, 59 were drawn the PS2's way (EE
+/// primitives, whose vertices keep no position of the frame before, so the upscaler took the hero for still in the world while
+/// the camera followed him, and blurred him whenever he moved: public issue #31) and one as a mesh of the armor under it.
+fn hero_entry(ram: &[u8], armor_entry: u32) -> Result<u32, String> {
+    let entry = rd_u32(ram, armor_entry as usize)?;
+    let skin = *ram.get(SKIN_WORN).ok_or("native: the skin byte past RAM")?;
+    Ok(if entry == NO_ARMOR || skin == 0 { entry } else { skin as u32 })
+}
+
 /// Where a run's mesh comes from: the core's class `n`, armor WAD entry `n`, class `c` of SCENE record `k`, the hero body
 /// (variant, texture), the held gadget of class id `n`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -2263,7 +2282,7 @@ impl Mobies {
     /// first frame decodes none of it (level 28's took 15.5 ms). Returns the skins' materials ids and the held gadget's class id.
     pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ram: &[u8], g: &MobyGlobals) -> Result<(Option<u32>, Option<u32>, Option<u32>), String> {
         // The hero's armor: -1 is the game's none (a level's first frames, before its code loads the armor).
-        match rd_u32(ram, g.armor_entry as usize)? {
+        match hero_entry(ram, g.armor_entry)? {
             NO_ARMOR => {}
             e => self.armor(device, queue, e)?,
         }
@@ -2546,7 +2565,7 @@ impl Mobies {
             _ => None,
         };
         let core = rd_u32(ram, g.core as usize)?;
-        let (hero, hero_at, wrench_at) = (rd_u32(ram, g.armor_entry as usize)?, rd_u32(ram, g.armor_buffer as usize)?, rd_u32(ram, g.wrench_block as usize)?);
+        let (hero, hero_at, wrench_at) = (hero_entry(ram, g.armor_entry)?, rd_u32(ram, g.armor_buffer as usize)?, rd_u32(ram, g.wrench_block as usize)?);
         // What the frame decodes from the disc the first time it needs it (the level's load decoded what its RAM named), logged
         // when it took the frame long (`UYA_NATIVE_TIMES`).
         let loads = (std::time::Instant::now(), self.armors.len(), self.materials.len(), self.scenes.len(), self.bodies.len(), self.gadgets.len());

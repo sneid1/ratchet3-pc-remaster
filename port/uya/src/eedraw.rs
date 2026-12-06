@@ -103,12 +103,25 @@ pub(crate) struct Target {
 /// seconds. Crossing Veldin, the buffers drawn into once went from 9 to 21, each kept whole and its depth cleared every frame.
 const TARGET_IDLE: u64 = 600;
 
-/// The EE triangles' textures: region 0x1A's textures and a white one, with a material set per TEST_1 AREF (256: the alpha
-/// test never passes).
-/// The quick-select ring's R2 tab (the rotated letters on the tab at the ring's lower left, a 32 x 32 HUD texture; the ring shows
-/// its second ring while R2 is held), drawn as the active device's input for R2 (`EeTextures::ring_tab`; the player, 19 November
-/// 2026: "it still shows to R2 prompt").
-const RING_TAB: &str = "fb793dd301dea0f9-69a9372fa06e85e0-0000155b";
+/// The HUD's big digits, 0 to 9 (the health meter's "34" before its "/34"): ten 32 x 32 PSMT8 HUD textures, one after another in
+/// the HUD bank (Aquatos: RAM 0x1F8A740 + 0x400 each), known by the image half of their names (`texnames::TexName::image`)
+/// whatever palette draws them. At 1440p each is drawn about 3.5 times its size beside the small "/34", which the port draws in
+/// its vector font (`text.rs`), so with no replacement for them (UPDATED TEXTURES off, or no updated textures installed) they
+/// were the only blurred numbers on the screen (public issue #27). Drawn finer instead, as the fonts' own textures are (`sharp`): the game's
+/// own digits at four times their resolution with sharp edges; a pack's or the remaster's replacement, when there is one, is
+/// still what is drawn.
+const DIGITS: [u64; 10] = [
+    0x8122_8339_f33b_ca24,
+    0xb829_735f_c285_5adc,
+    0xde1e_e3cc_9819_787c,
+    0x0d6f_5ae2_2bd1_6437,
+    0x43a8_7a97_11c0_fc7a,
+    0xb6d2_4fd6_f5a5_581c,
+    0xeace_a0d0_f6d0_9d62,
+    0xd94a_18d7_e333_a5ff,
+    0xfe02_ba84_14c1_7ec9,
+    0x499f_d636_9a33_e5a4,
+];
 
 /// What the EE textures' decode and hash cost (`EeTextures::census`): the frames built, the textures decoded or rebuilt from their
 /// source, their texels, the bytes hashed to name them and the nanoseconds in all of it.
@@ -164,6 +177,8 @@ fn hash_levels(levels: &[Vec<[u8; 4]>]) -> u64 {
     levels.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, l| hash_texels(h, l))
 }
 
+/// The EE triangles' textures: region 0x1A's textures and a white one, with a material set per TEST_1 AREF (256: the alpha
+/// test never passes).
 pub(crate) struct EeTextures {
     /// This frame's textures made from the frame's RAM, by TEX0, the uploads' sources, TEXA and (for a CLUT GS memory holds) the
     /// transfers written: the frame's RAM and GS memory do not change within `build`, so a second primitive of the same texture
@@ -241,10 +256,11 @@ pub(crate) struct EeTextures {
     hud_pal: HashMap<u32, usize>,
     hud_bases: [u32; 5],
     hud_made: HashMap<(usize, usize), u32>,
-    /// The HUD textures (as `hud_made` keys them) that are the quick-select ring's R2 tab (`RING_TAB`), and the tab drawn as the
-    /// active device's input for R2 (`ring_tab`): the atlas's version and the icon's cell it was made of, and its index.
-    ring_tabs: std::collections::HashSet<(usize, usize)>,
-    ring_tab_icon: Option<((u32, [u32; 4]), u32)>,
+    /// The HUD textures (as `hud_made` keys them) that picture a PS2 button (`prompts::HUD_BUTTONS`): the button, the share its
+    /// icon fills and the texture's size; and the icons drawn in their place (`button_icon`), by button, fill and size: the
+    /// atlas's version and the icon's cell each was made of, and its index.
+    hud_buttons: HashMap<(usize, usize), (crate::prompts::Button, f32, (usize, usize))>,
+    button_icons: HashMap<(crate::prompts::Button, u32, (usize, usize)), ((u32, [u32; 4]), u32)>,
     /// The GS RAM image and its images; this frame's GS block of its base (the word at 0x1A1EF0 / 256); its textures made so
     /// far, by TBP and CBP.
     gs_ram: (Vec<u8>, Vec<uyafmt::hud::GsRamImage>),
@@ -342,7 +358,7 @@ impl EeTextures {
         sizes.push((size.0 as usize, size.1 as usize));
         sizes.push((MAIN_GS.0 as usize, MAIN_GS.1 as usize));
         sizes.push((DISPLAY_GS.0 as usize, DISPLAY_GS.1 as usize));
-        let mut t = EeTextures { frame_memo: HashMap::new(), raw: HashMap::new(), raw_pic: HashMap::new(), raw_bytes: 0, work: TexWork::default(), work_seen: Default::default(), base, by_aref: HashMap::new(), offsets, cluts, sizes, white, region, loaded: HashMap::new(), ram_made: HashMap::new(), menu, menu_at: None, streams, streamed: Vec::new(), stream_bytes: HashMap::new(), targets: HashMap::new(), target_frame: 0, main_snap, main_snap_index, main_dst, main_gs, main_gs_index, main_gs_map: [0.0; 4], display_gs, display_gs_index, grab, grab_index, grabbed: std::collections::HashSet::new(), grab_original: None, size, hud, hud_tex: HashMap::new(), hud_pal: HashMap::new(), hud_bases: [0; 5], hud_made: HashMap::new(), ring_tabs: std::collections::HashSet::new(), ring_tab_icon: None, gs_ram, gs_base: 0, gs_made: HashMap::new(), gsm: crate::gsmem::GsMemory::new(), gsm_cache: HashMap::new(), gsm_made: HashMap::new(), prompts: Default::default(), frame: Vec::new(), pre: Vec::new() };
+        let mut t = EeTextures { frame_memo: HashMap::new(), raw: HashMap::new(), raw_pic: HashMap::new(), raw_bytes: 0, work: TexWork::default(), work_seen: Default::default(), base, by_aref: HashMap::new(), offsets, cluts, sizes, white, region, loaded: HashMap::new(), ram_made: HashMap::new(), menu, menu_at: None, streams, streamed: Vec::new(), stream_bytes: HashMap::new(), targets: HashMap::new(), target_frame: 0, main_snap, main_snap_index, main_dst, main_gs, main_gs_index, main_gs_map: [0.0; 4], display_gs, display_gs_index, grab, grab_index, grabbed: std::collections::HashSet::new(), grab_original: None, size, hud, hud_tex: HashMap::new(), hud_pal: HashMap::new(), hud_bases: [0; 5], hud_made: HashMap::new(), hud_buttons: HashMap::new(), button_icons: HashMap::new(), gs_ram, gs_base: 0, gs_made: HashMap::new(), gsm: crate::gsmem::GsMemory::new(), gsm_cache: HashMap::new(), gsm_made: HashMap::new(), prompts: Default::default(), frame: Vec::new(), pre: Vec::new() };
         // The display buffer, which each frame's picture is copied into.
         t.target(device, DISPLAY, MAIN_GS.1)?;
         Ok(t)
@@ -625,8 +641,8 @@ impl EeTextures {
             (None, None) => return Err(format!("EE triangle: HUD texture {ti}: no palette at GS block {cbp:#x}")),
         };
         let key = (ti, pal.0 << 28 | pal.1);
-        if self.ring_tabs.contains(&key) {
-            if let Some(i) = self.ring_tab(device, queue) {
+        if let Some(&(button, fill, size)) = self.hud_buttons.get(&key) {
+            if let Some(i) = self.button_icon(device, queue, button, fill, size) {
                 return Ok(i);
             }
         }
@@ -649,53 +665,64 @@ impl EeTextures {
         let gs = uyafmt::core::GsLevel { psm: psm as u32, texels: texels.to_vec(), clut };
         let tx = uyafmt::core::Texture { width: 1 << t.lw, height: 1 << t.lh, levels: vec![px], gs: Some(gs) };
         crate::texnames::dump_ui(&tx)?;
+        let name = crate::texnames::name(&tx)?;
         let EeTextures { base, by_aref, sizes, .. } = &mut *self;
-        let i = base.push(device, queue, &tx, &mut by_aref.values_mut().collect::<Vec<_>>())?;
+        let others = &mut by_aref.values_mut().collect::<Vec<_>>();
+        let i = if name.is_some_and(|n| DIGITS.contains(&n.image())) {
+            base.push_finer(device, queue, &tx, &sharp(&tx, Some((0.2, 0.8))), others)?
+        } else {
+            base.push(device, queue, &tx, others)?
+        };
         sizes.push((tx.width, tx.height));
         self.hud_made.insert(key, i);
-        if crate::texnames::name(&tx)?.is_some_and(|n| n.stem() == RING_TAB) {
-            self.ring_tabs.insert(key);
-            if let Some(t) = self.ring_tab(device, queue) {
-                return Ok(t);
+        if let Some(n) = name {
+            let stem = n.stem();
+            if let Some(&(_, button, fill)) = crate::prompts::HUD_BUTTONS.iter().find(|b| b.0 == stem) {
+                let size = (tx.width, tx.height);
+                self.hud_buttons.insert(key, (button, fill, size));
+                if let Some(t) = self.button_icon(device, queue, button, fill, size) {
+                    return Ok(t);
+                }
             }
         }
         Ok(i)
     }
 
-    /// The quick-select ring's R2 tab as the active device shows R2 (`prompts::Atlas::icon`: with the keyboard and mouse the key
-    /// bound to the action on R2, CROUCH; on an Xbox controller its button), or None where the game's own "R2" stays (a
-    /// PlayStation controller, no device look). The icon, its shape kept, fills the middle of a texture four times the tab's 32
-    /// texels a side, counted at 32 (the sprite's coordinates are the tab's texels: `push_sharp`'s way).
-    fn ring_tab(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<u32> {
+    /// A HUD texture of `size` texels that pictures PS2 button `button` (`prompts::HUD_BUTTONS`) as the active device shows the
+    /// button (`prompts::Atlas::icon`: with the keyboard and mouse the key bound to the action on it, as the R2 tab's CROUCH; on an
+    /// Xbox controller its button), or None where the game's own picture stays (a PlayStation controller, no device look). The icon,
+    /// its shape kept, fills `fill` of the middle of a texture four times the size, counted at the size (the sprite's coordinates
+    /// are the texture's texels: `push_sharp`'s way).
+    fn button_icon(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, button: crate::prompts::Button, fill: f32, size: (usize, usize)) -> Option<u32> {
         let look = self.prompts.look.clone()?;
-        let cell = look.atlas.icon(look.device, &look.bindings, crate::prompts::Button::R2)?;
+        let cell = look.atlas.icon(look.device, &look.bindings, button)?;
         let made = (look.atlas.version, cell);
-        if let Some((m, i)) = self.ring_tab_icon {
+        let key = (button, fill.to_bits(), size);
+        if let Some(&(m, i)) = self.button_icons.get(&key) {
             if m == made {
                 return Some(i);
             }
         }
-        const SIDE: usize = 128;
-        const FILL: f32 = 0.8;
+        let (sw, sh) = (4 * size.0, 4 * size.1);
         let [cx, cy, cw, ch] = cell;
-        let scale = (SIDE as f32 * FILL) / cw.max(ch) as f32;
+        let scale = (sw.min(sh) as f32 * fill) / cw.max(ch) as f32;
         let (w, h) = ((cw as f32 * scale).round() as usize, (ch as f32 * scale).round() as usize);
-        let (x0, y0) = ((SIDE - w) / 2, (SIDE - h) / 2);
+        let (x0, y0) = ((sw - w) / 2, (sh - h) / 2);
         let atlas = &look.atlas.texture;
-        let mut px = vec![[0u8; 4]; SIDE * SIDE];
+        let mut px = vec![[0u8; 4]; sw * sh];
         for y in 0..h {
             for x in 0..w {
                 // The icon's texel under the pixel's middle.
                 let (u, v) = (cx as usize + ((x as f32 + 0.5) / scale) as usize, cy as usize + ((y as f32 + 0.5) / scale) as usize);
-                px[(y0 + y) * SIDE + x0 + x] = atlas.levels[0][v.min(atlas.height - 1) * atlas.width + u.min(atlas.width - 1)];
+                px[(y0 + y) * sw + x0 + x] = atlas.levels[0][v.min(atlas.height - 1) * atlas.width + u.min(atlas.width - 1)];
             }
         }
-        let big = uyafmt::core::Texture { width: SIDE, height: SIDE, levels: vec![px], gs: None };
+        let big = uyafmt::core::Texture { width: sw, height: sh, levels: vec![px], gs: None };
         let view = view(device, queue, &big);
         let EeTextures { base, by_aref, sizes, .. } = &mut *self;
-        sizes.push((32, 32));
-        let i = base.push_view(view, (32, 32), &mut by_aref.values_mut().collect::<Vec<_>>());
-        self.ring_tab_icon = Some((made, i));
+        sizes.push(size);
+        let i = base.push_view(view, (size.0 as u32, size.1 as u32), &mut by_aref.values_mut().collect::<Vec<_>>());
+        self.button_icons.insert(key, (made, i));
         Some(i)
     }
 

@@ -31,15 +31,29 @@
 //! (products of two 16-bit values over 0x8000, what is written saturated to 16 bits); each side's outputs, a zero between each
 //! two, go through the same FIR doubled back to 48 kHz, and the result times the depth (the core's EVOL) is the reverb's return.
 //! The work area is the mode's own size: the module sets EEA to its area's last byte (area + size - 1) and libsd starts it
-//! `size` bytes below the end of EEA's 128 KiB page, so the network's ring is the mode's size wherever the allocator put it.
+//! `size` bytes below the end of EEA's 128 KiB page, so the network's ring is the mode's size wherever the allocator put it
+//! (989snd FUN_0000F2D4 ends every work area at a page's end).
+//!
+//! Mode 0 (off) is a network too: libsd's registers for it are every volume zero, the all-passes at the position itself and
+//! the reflections written one unit on, over a ring of 16 bytes (2 units). With the effect off (EFFECT_ENABLE 0: nothing
+//! written) each side's output is the word at the position, so the core returns its ring's 8 words in turn at 24 kHz, through
+//! the FIR, times the depth. The switch to mode 0 neither clears nor moves EEA (FUN_0000D5B4 clears and sets EEA only for a
+//! mode above 0), so the ring is the last 16 bytes of the last mode's work area, as its network left them when the switch
+//! turned the effect off: the engine keeps them (`Effect::tail`). The module's heap may give that memory to a bank once a later
+//! 0x51 frees the area; the engine keeps no SPU memory and does not follow that (989snd allocates banks first-fit from the
+//! bottom of its heap, FUN_0000F1FC, and work areas best-fit at a page's end). On a core no mode has run on, the ring is the
+//! top of EEA's page as the console's boot left it (libsd's start: ESA 0x1DFFF0 and 0x1FFFF0), which the engine does not have
+//! (`NO_AREA`).
 //!
 //! What the module does with its calls (989snd FUN_0000D4B0, FUN_0000D5B4, FUN_0000D9BC, FUN_0000D2D0, FUN_0000D278,
 //! FUN_00003724, FUN_00003794, FUN_00003998, FUN_0000DA68):
 //! - 0x50 `mask, mode, depth, delay, feedback`: the mode (with its delay and feedback) is set on each core of the mask (bit 0 the
 //!   first, bit 1 the second) and then the depth of both sides. A mode that is already set only takes the new delay and feedback.
-//!   A new mode switches the core's effect off (EFFECT_ENABLE 0: the network runs and writes nothing) with its EVOL at 0 and
-//!   clears its work area; 10 ticks later the depth is applied and the effect switched on. A mode whose work area is larger than
-//!   the one reserved for the core (0x51) is refused and the old one stays. The game's boot sets mode 0 on the second core.
+//!   A new mode switches the core's effect off (EFFECT_ENABLE 0: the network runs and writes nothing) with its EVOL at 0; a mode
+//!   above 0 clears its work area, and 10 ticks later the depth is applied and the effect switched on (also when mode 0 was set in
+//!   between). A mode whose work area is larger than the one reserved for the core (0x51) is refused and the old one stays; the
+//!   depth is applied all the same (FUN_0000D9BC runs after the refusal). Mode 0 takes the depth at once. The game's boot sets
+//!   mode 0 on the second core.
 //! - 0x51 `mask, mode`: reserves the work area of that mode for the core (0 gives it up), so that later modes up to its size
 //!   need no new area.
 //! - 0x10 `mask, depth, time, side`: moves the depth of side 1 (left), 2 (right) or 3 (both) to `depth` in `time` ticks: at once
@@ -58,11 +72,10 @@
 /// Ticks a new mode's work area takes to clear (989snd FUN_0000D5B4 sets 10).
 const SETTLE: u32 = 10;
 
-/// Why a core in mode 0 cannot be given a depth: its effect is off then (EFFECT_ENABLE is only switched on after a mode's work
-/// area is cleared) and mode 0's registers (every volume zero, the all-passes at the position itself) return the word at the
-/// position of its ring (mode 0's work area) at the top of EEA's page: SPU memory the module never cleared (the end of the last mode's work
-/// area, or what was there before any), which the engine does not have.
-const OFF_DEPTH: &str = "the chip would return the stale words of its work area, which the engine does not have";
+/// Why a core no mode has run on cannot be given a depth: in mode 0 it returns the words of its ring, the top 16 bytes of EEA's
+/// page, and before any mode has run there those are SPU memory as the console's boot left it (neither libsd's start nor the
+/// module's writes them).
+const NO_AREA: &str = "no mode has run on the core, so mode 0's work area is SPU memory as the console's boot left it, which the engine does not have";
 
 /// The half-band FIR of the reverb's input and output (psx-spx "SPU Reverb Formula": 39 taps, symmetric, the centre 0x4000).
 const FIR: [i32; 39] = [
@@ -70,10 +83,12 @@ const FIR: [i32; 39] = [
     0x0534, 0, -0x0268, 0, 0x010a, 0, -0x0067, 0, 0x0023, 0, -0x000a, 0, 0x0002, 0, -0x0001,
 ];
 
-/// The modes' work area sizes (bytes, 989snd's table) and effect registers (libsd's table).
+/// The modes' work area sizes (bytes, 989snd's table), their rings (16-bit words, libsd's table: mode 0's is 16 bytes where 989snd
+/// counts 0x80) and effect registers (libsd's table).
 #[derive(Clone)]
 pub struct Presets {
     bytes: [usize; 10],
+    words: [usize; 10],
     regs: [[u16; 32]; 10],
 }
 
@@ -83,7 +98,7 @@ impl Presets {
     pub fn from_modules(snd: &[u8], sd: &[u8]) -> Result<Presets, String> {
         let w32 = |m: &[u8], a: usize| m.get(a..a + 4).map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")));
         let w16 = |m: &[u8], a: usize| m.get(a..a + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
-        let mut p = Presets { bytes: [0; 10], regs: [[0; 32]; 10] };
+        let mut p = Presets { bytes: [0; 10], words: [0; 10], regs: [[0; 32]; 10] };
         for mode in 0..10 {
             let units = w32(sd, 0x4a98 + 4 * mode).ok_or("libsd: the effect sizes are past the module image")?;
             let bytes = w32(snd, 0x1dfc0 + 4 * mode).ok_or("989snd: the work area table is past the module image")?;
@@ -91,6 +106,7 @@ impl Presets {
                 return Err(format!("libsd's effect mode {mode} is {:#x} bytes, 989snd's work area for it {bytes:#x}: not the tables this reads", units * 8));
             }
             p.bytes[mode] = bytes as usize;
+            p.words[mode] = units as usize * 4;
             for r in 0..32 {
                 p.regs[mode][r] = w16(sd, 0x4ac4 + 0x44 * mode + 2 * r).ok_or("libsd: the effect registers are past the module image")?;
             }
@@ -98,6 +114,10 @@ impl Presets {
         let off = &p.regs[0];
         if off[..10].iter().chain(&off[26..]).any(|&v| v != 0) {
             return Err(format!("libsd's effect mode 0 has registers {off:x?}: not the off mode this reads"));
+        }
+        // `Effect::tail` takes mode 0's ring from the end of a mode's work area.
+        if (1..10).any(|m| p.words[m] < p.words[0]) || p.words[0] == 0 {
+            return Err(format!("libsd's effect sizes {:x?} (8-byte units): mode 0's is not the smallest", p.words.map(|w| w / 4)));
         }
         Ok(p)
     }
@@ -121,6 +141,11 @@ impl Presets {
     /// The work area's size of `mode` in bytes (989snd's: what 0x51 reserves and 0x50 compares).
     pub fn area(&self, mode: u32) -> usize {
         self.bytes[mode as usize]
+    }
+
+    /// The ring of `mode` in 16-bit words (libsd's: where it starts below the end of EEA's page).
+    fn ring(&self, mode: u32) -> usize {
+        self.words[mode as usize]
     }
 }
 
@@ -155,6 +180,22 @@ impl Effect {
     /// New registers on the same work area (the echo's and the delay's delay and feedback).
     fn set_regs(&mut self, regs: [u16; 32]) {
         self.r = regs.map(|v| v as i16 as i32);
+    }
+
+    /// Mode 0 after this mode: its ring is the last `words` words of this work area as this network left them (libsd puts it at
+    /// the end of EEA's page, where this area ends, and nothing clears it); the position goes on there if it is in them, else
+    /// starts at their first (the address steps to the larger of ESA and the next word); the FIR's histories go on.
+    fn tail(&self, regs: [u16; 32], words: usize) -> Effect {
+        let n = self.ram.len();
+        Effect {
+            r: regs.map(|v| v as i16 as i32),
+            ram: self.ram[n - words..].to_vec(),
+            pos: self.pos.checked_sub(n - words).unwrap_or(0),
+            input: self.input,
+            output: self.output,
+            right: self.right,
+            write: false,
+        }
     }
 
     /// The word `units` 8-byte units on from the position, `back` words before it.
@@ -258,6 +299,15 @@ impl Clean {
         self.iir = (1.0 - (1.0 - a).powf(1.0 / self.scale)) as f32;
     }
 
+    /// Mode 0 after this mode: `Effect::tail`, the ring the same time long at this network's rate.
+    fn tail(&self, regs: [u16; 32], words: usize) -> Clean {
+        let n = self.ram.len();
+        let k = ((words as f64 * self.scale).round() as usize).max(1);
+        let mut c = Clean { g: [0.0; 32], r: [0; 32], ram: self.ram[n - k..].to_vec(), pos: self.pos.checked_sub(n - k).unwrap_or(0), scale: self.scale, iir: 0.0, write: false };
+        c.set_regs(regs);
+        c
+    }
+
     /// The sample `units` 8-byte units (four words of the chip's: as many 24 kHz cycles) on from the position, `back` samples
     /// before it.
     fn at(&self, units: i32, back: usize) -> usize {
@@ -320,8 +370,11 @@ struct Unit {
     reserved: u32,
     depth: [i32; 2],
     settle: u32,
+    /// EFFECT_ENABLE: the network writes its work area (off at a mode's switch, on when a clear ends).
+    write: bool,
     /// The depth fades running (989snd 0x1E4A0 and 0x1E4C4 + 0x48c): the step a tick and the depth it stops at, per side.
     fade: [Option<(i32, i32)>; 2],
+    /// The network over the work area: none until a mode above 0 has run on the core (`NO_AREA`).
     effect: Option<Effect>,
     /// At an output rate other than 48 kHz (AUDIO > MIXING): the network runs at its own 48 kHz, its input resampled to it and
     /// its return back (`sinc::Stream`).
@@ -332,15 +385,14 @@ struct Unit {
 
 impl Unit {
     fn new() -> Unit {
-        Unit { mode: 0, reserved: 0, depth: [0; 2], settle: 0, fade: [None; 2], effect: None, conv: None, clean: None }
+        Unit { mode: 0, reserved: 0, depth: [0; 2], settle: 0, write: false, fade: [None; 2], effect: None, conv: None, clean: None }
     }
 
     /// The clean network's sample (1.0 full scale, times the depth): nothing while the work area clears.
     fn run_clean(&mut self, x: [f32; 2]) -> [f32; 2] {
-        let settled = self.settle == 0;
         let Some(c) = self.clean.as_mut() else { return [0.0; 2] };
-        let y = c.run(x, settled);
-        if !settled {
+        let y = c.run(x, self.write);
+        if self.settle > 0 {
             return [0.0; 2];
         }
         [0, 1].map(|s| y[s] * self.depth[s] as f32 / 32768.0)
@@ -364,7 +416,7 @@ impl Unit {
     /// clears the effect is switched off (it runs, writes nothing) and its EVOL is 0.
     fn run(&mut self, x: [i32; 2]) -> [i32; 2] {
         let Some(e) = self.effect.as_mut() else { return [0; 2] };
-        let y = e.run(x, self.settle == 0);
+        let y = e.run(x, self.write);
         if self.settle > 0 {
             return [0; 2];
         }
@@ -400,8 +452,9 @@ impl Reverb {
         }
     }
 
-    /// 0x50 (989snd FUN_0000D4B0): the mode, its delay and feedback, and the depth of both sides, for each core of `mask`. An
-    /// error for a depth on a core left in mode 0 (`OFF_DEPTH`).
+    /// 0x50 (989snd FUN_0000D4B0): the mode, its delay and feedback, and the depth of both sides, for each core of `mask`; the
+    /// depth also when the mode is refused (FUN_0000D9BC runs after FUN_0000D5B4 whatever it answered). An error for a depth on a
+    /// core no mode has run on (`NO_AREA`).
     pub fn set(&mut self, mask: u32, mode: u32, depth: i32, delay: u32, feedback: u32) -> Result<(), String> {
         for c in 0..2 {
             if mask >> c & 1 == 0 {
@@ -409,8 +462,8 @@ impl Reverb {
             }
             self.set_mode(c, mode, delay, feedback);
             let d = depth as i16 as i32;
-            if self.unit[c].mode == 0 && d != 0 {
-                return Err(format!("reverb: core {c} in mode 0 given the depth {d:#x}: {OFF_DEPTH}"));
+            if self.unit[c].effect.is_none() && d != 0 {
+                return Err(format!("reverb: core {c} in mode {} given the depth {d:#x}: {NO_AREA}", self.unit[c].mode));
             }
             self.unit[c].depth = [d; 2];
         }
@@ -421,7 +474,7 @@ impl Reverb {
     fn set_mode(&mut self, c: usize, mode: u32, delay: u32, feedback: u32) {
         let mode = mode.min(9);
         let regs = self.presets.regs(mode, delay, feedback);
-        let (area_reserved, area_mode) = (self.presets.area(self.unit[c].reserved), self.presets.area(mode));
+        let (area_reserved, area_mode, words) = (self.presets.area(self.unit[c].reserved), self.presets.area(mode), self.presets.ring(mode));
         let u = &mut self.unit[c];
         if u.mode == mode {
             // sceSdSetEffectAttr again: the echo's and the delay's delay and feedback, on the same work area.
@@ -438,13 +491,23 @@ impl Reverb {
             self.refused += 1;
             return;
         }
+        if u.mode > 0 {
+            // sceSdSetCoreAttr(EFFECT_ENABLE, 0) with the EVOL at 0 (the depth then comes from `set`).
+            u.write = false;
+        }
         u.fade = [None; 2];
+        if mode > 0 {
+            // The new work area is cleared (sceSdClearEffectWorkArea) and its effect switched on 10 ticks later (`tick`).
+            u.effect = Some(Effect::new(regs, words));
+            u.clean = Some(Clean::new(regs, words, self.rate));
+            u.settle = SETTLE;
+        } else {
+            // Mode 0 after a mode above 0 (the same mode returned above, so the core has run one): not cleared, its ring the
+            // end of that mode's work area; a clear still running goes on (`tick`).
+            u.effect = u.effect.as_ref().map(|e| e.tail(regs, words));
+            u.clean = u.clean.as_ref().map(|c| c.tail(regs, words));
+        }
         u.mode = mode;
-        // A new mode's work area is cleared (sceSdClearEffectWorkArea) and its effect switched on 10 ticks later; mode 0's
-        // registers are all zero (`Presets::from_modules`), so an effect of mode 0 returns nothing.
-        u.effect = (mode != 0).then(|| Effect::new(regs, self.presets.area(mode) / 2));
-        u.clean = (mode != 0).then(|| Clean::new(regs, self.presets.area(mode) / 2, self.rate));
-        u.settle = if mode != 0 { SETTLE } else { 0 };
     }
 
     /// 0x51 (989snd FUN_0000D2D0): reserves the work area of `mode` for each core of `mask` (0 gives it up; a mode already set
@@ -467,7 +530,7 @@ impl Reverb {
     }
 
     /// 0x10 (989snd FUN_00003794): the depth of side `side` (1 left, 2 right, 3 both) of each core of `mask` moves to `depth` in
-    /// `time` ticks. An error for a depth other than 0 on a core in mode 0, on the way or at the end (`OFF_DEPTH`).
+    /// `time` ticks, in any mode. An error for a depth other than 0 on a core no mode has run on (`NO_AREA`).
     pub fn fade(&mut self, mask: u32, depth: i32, time: i32, side: u32) -> Result<(), String> {
         for c in 0..2 {
             if mask >> c & 1 == 0 {
@@ -480,8 +543,8 @@ impl Reverb {
                 let u = &mut self.unit[c];
                 u.fade[s] = None;
                 let to = depth as i16 as i32;
-                if u.mode == 0 && (to != 0 || (time != 0 && u.depth[s] != 0)) {
-                    return Err(format!("reverb: core {c} in mode 0, its depth moved from {:#x} to {to:#x} in {time} ticks: {OFF_DEPTH}", u.depth[s]));
+                if u.effect.is_none() && to != 0 {
+                    return Err(format!("reverb: core {c} in mode {}, its depth moved to {to:#x} in {time} ticks: {NO_AREA}", u.mode));
                 }
                 if time == 0 {
                     u.depth[s] = to;
@@ -498,11 +561,15 @@ impl Reverb {
         Ok(())
     }
 
-    /// One tick (989snd FUN_0000DA68, FUN_00003998): the work area's clearing runs down and the depth fades step.
+    /// One tick (989snd FUN_0000DA68, FUN_00003998): the work area's clearing runs down (at its end the depth applies and the
+    /// effect is switched on, whatever the mode is by then) and the depth fades step.
     pub fn tick(&mut self) {
         for u in self.unit.iter_mut() {
             if u.settle > 0 {
                 u.settle -= 1;
+                if u.settle == 0 {
+                    u.write = true;
+                }
             }
             for s in 0..2 {
                 if let Some((step, to)) = u.fade[s] {

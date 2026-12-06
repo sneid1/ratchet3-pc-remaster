@@ -55,7 +55,7 @@ use crate::mobies::EePrim;
 use std::sync::Arc;
 
 /// The PS2 buttons the glyphs show.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Button {
     Cross = 0,
     Circle = 1,
@@ -419,6 +419,24 @@ impl Button {
         }
     }
 }
+
+/// The HUD textures (a level's HUD banks: `uyafmt::hud`) that picture a PS2 button, by their PCSX2 names
+/// (`texnames::TexName::stem`, as the HUD samples them: the tab PSMT8H, the notes PSMT8): the button, and the share of the texture the device's icon
+/// fills in their place (`eedraw::EeTextures::hud_decode`). Unlike the glyphs (module doc) they are sprites of their own, so the
+/// swap of the glyphs never sees them.
+/// - The quick-select ring's R2 tab (the rotated letters on the tab at the ring's lower left, a 32 x 32 texture; the ring shows its
+///   second ring while R2 is held); the player, 19 November 2026: "it still shows to R2 prompt".
+/// - The Tyhrranoid talk minigame's notes (the song Clank plays back in the Tyhrra-Guise, levels 22 and 27; the same four 32 x 32
+///   textures and palettes in both): func_L27_0039E850 (func_L22_003B6360's twin) draws a note of Triangle, Circle, Cross or
+///   Square as HUD sprite 0xED29, 0xED27, 0xED2A or 0xED28, each a button's disc that fills its texture (the arrows' notes,
+///   0xED2B turned, picture no button); issue #23: "When using an Xbox/Steam Deck controller it still shows the PlayStation icons".
+pub(crate) const HUD_BUTTONS: [(&str, Button, f32); 5] = [
+    ("fb793dd301dea0f9-69a9372fa06e85e0-0000155b", Button::R2, 0.8),
+    ("2d6f96e91205a47c-3ea2cdbadf86c15e-00001553", Button::Circle, 1.0),
+    ("b1d0417ccf052b3f-e5b2fe4662ae9658-00001553", Button::Square, 1.0),
+    ("66b2bcc89acbdbb2-eaad83a34c9fbe08-00001553", Button::Triangle, 1.0),
+    ("527f2cafb607cce2-6b3bd973ed8fe3b3-00001553", Button::Cross, 1.0),
+];
 
 /// The look of one level's EE textures (None: the game's own glyphs and font), and the atlases' indices in the EE textures once
 /// made.
