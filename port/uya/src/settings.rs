@@ -367,7 +367,7 @@ pub const OPTIONS: &[Opt] = &[
         presets: None,
         about: "Looks for a newer release when the game starts and says so in the main menu. Not used when RecompLauncher runs the game: it updates it itself.",
     },
-    // PLAN 10: HIGH QUALITY mixes the game's sound at the output device's own rate (from the next start: `audio.rs`), each voice
+    // PLAN 10: HIGH QUALITY mixes the game's sound at the output device's own rate up to 96 kHz (from the next start: `audio.rs`), each voice
     // reading its sample with a windowed sinc (`snd::sinc`) instead of the 4-point Hermite, the device's read and the movies'
     // sound the same; ORIGINAL is the 48 kHz mix.
     Opt {
@@ -377,7 +377,7 @@ pub const OPTIONS: &[Opt] = &[
         values: &[("original", "ORIGINAL"), ("high_quality", "HIGH QUALITY")],
         default: 0,
         presets: None,
-        about: "High quality: the mix at your device's own rate (from the next start), with a sinc resampler. Original: 48 kHz.",
+        about: "High quality: the mix at your device's own rate, up to 96 kHz (from the next start), with a sinc resampler. Original: 48 kHz.",
     },
     // PLAN 10: CLEAN runs the PS2 sound chip's reverb network from the game's own reverb settings in floating point at the mix's
     // rate (`snd/reverb.rs`, `Clean`): the same rooms, without the chip's 24 kHz band limit and 16-bit grain.

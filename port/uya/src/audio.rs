@@ -25,7 +25,7 @@
 //! - A movie plays inside one field. Its sound goes into the ring ahead of its pictures and the audio hardware's clock is the
 //!   movie's clock: a picture is shown when `Link::heard` has reached its time (`cinema.rs`).
 //!
-//! AUDIO > MIXING (PLAN 10): with HIGH QUALITY the engine mixes at the output device's own rate (from the next start: the ring is
+//! AUDIO > MIXING (PLAN 10): with HIGH QUALITY the engine mixes at the output device's own rate, up to 96 kHz (`HQ_MAX`; from the next start: the ring is
 //! made at it, `Link::rate`), each voice reads its sample with the windowed sinc (`snd::sinc`), the device reads the ring with it
 //! too, and a movie's 48 kHz sound comes into the ring resampled with it; ORIGINAL is the 48 kHz mix and the 4-point Hermite.
 //!
@@ -69,6 +69,14 @@ pub fn wav_header_at(frames: u64, rate: u32) -> [u8; 44] {
 
 /// The original mix's rate (and a movie's sound's).
 const RATE: f64 = 48000.0;
+/// The fastest HIGH QUALITY mixes at. A faster device (176.4, 192, 384 kHz) gets the mix at its rate divided by the smallest whole
+/// number that brings it to this or under, and the device's read (the windowed sinc) takes it from there (`hq_rate`). The engine's
+/// work grows with the rate, and the game's sound calls take the engine's lock that the mixer thread holds while it mixes a field
+/// (`mix`): at 384 kHz (the report 174534 player's S/PDIF device) a field took eight times the 48 kHz mix's work, and in a fight
+/// on Marcadia the game's code ran past 165 of 300 fields, 77 of them cut off right after a sound call of its per-field sound
+/// update (func_0039EE68), and drew 138 frames of the 300.
+const HQ_MAX: f64 = 96000.0;
+/// The sizes below are frames of the 48 kHz mix; a ring made at another rate holds the same time (`Sizes`).
 /// Frames in the ring before the device starts (or starts again after an underrun): about four fields.
 const PRIME: usize = 3200;
 /// A movie's sound: the seconds of it in the ring before the device starts, and the frames the device starts again at after it
@@ -99,6 +107,37 @@ const SLOW_MS: f64 = 25.0;
 const WAKE: Duration = Duration::from_millis(2);
 const LOW: usize = 1200;
 const OVERDUE: Duration = Duration::from_millis(25);
+/// The last 100 ms the device played (`Ring::heard_lately`).
+const HEARD: usize = 4800;
+
+/// HIGH QUALITY's mix rate for a device at `device` frames a second (`HQ_MAX`).
+fn hq_rate(device: f64) -> f64 {
+    device / (device / HQ_MAX).ceil().max(1.0)
+}
+
+/// The ring's sizes at its rate: the constants' 48 kHz frames scaled to the same time. Unscaled, a ring at the device's rate held
+/// less sound the faster the device: at 96 kHz `LIMIT` held three fields instead of six, and at 384 kHz a field's 6,406 frames
+/// were over it and every field's sound was dropped (the report 174534 player: in 115,200 fields only the movies' 13 s of sound,
+/// which the ring takes whole, played).
+#[derive(Clone, Copy)]
+struct Sizes {
+    prime: usize,
+    resume: usize,
+    target: f64,
+    limit: usize,
+    low: usize,
+    heard: u64,
+    /// `ADJ_GAIN` per frame of the ring.
+    gain: f64,
+}
+
+impl Sizes {
+    fn at(rate: f64) -> Sizes {
+        let k = rate / RATE;
+        let n = |f: usize| (f as f64 * k).round() as usize;
+        Sizes { prime: n(PRIME), resume: n(MOVIE_RESUME), target: TARGET * k, limit: n(LIMIT), low: n(LOW), heard: n(HEARD) as u64, gain: ADJ_GAIN / k }
+    }
+}
 
 /// `--mute` and `--wav FILE` of `uya play`.
 #[derive(Clone, Default)]
@@ -161,6 +200,8 @@ struct Ring {
     control: bool,
     /// The frames in the ring before the device starts or starts again (`PRIME`; a movie's own, `movie_begin`).
     start_at: usize,
+    /// The sizes at the ring's rate.
+    sizes: Sizes,
     gain: f32,
     last: [f32; 2],
     /// `popped` when the device last played a frame that was not silent.
@@ -187,6 +228,8 @@ pub struct Link {
     /// The ring's rate (the mix's: 48 kHz, or the device's own with AUDIO > MIXING), whether the device reads it with the windowed
     /// sinc, and a movie's sound on its way from its 48 kHz to the ring's rate.
     rate: f64,
+    /// The ring's sizes at `rate`.
+    sizes: Sizes,
     hq: std::sync::atomic::AtomicBool,
     movie_rs: Mutex<Option<crate::snd::sinc::Stream>>,
 }
@@ -246,7 +289,7 @@ fn unit(f: Frame) -> [f32; 2] {
 impl Ring {
     /// Whether the device played something in the last 100 ms (a ring that runs dry in silence loses nothing).
     fn heard_lately(&self) -> bool {
-        self.popped.saturating_sub(self.loud) < 4800
+        self.popped.saturating_sub(self.loud) < self.sizes.heard
     }
 
     /// Silence: what the device played last, faded out.
@@ -269,7 +312,7 @@ impl Ring {
             self.quiet = false;
             if !self.control {
                 // Inside a movie: after a dry-out the sound comes back at once (`MOVIE_RESUME`).
-                self.start_at = MOVIE_RESUME;
+                self.start_at = self.sizes.resume;
             }
             self.gain = 0.0;
             self.avg = self.buf.len() as f64;
@@ -345,6 +388,7 @@ impl Ring {
 impl Link {
     fn new(wav: Option<Wav>, rate: f64) -> Link {
         let anchor = Anchor { at: Instant::now(), pos: 0.0, end: 0.0, latency: 0.0, rate };
+        let sizes = Sizes::at(rate);
         let ring = Ring {
             buf: VecDeque::with_capacity(1 << 16),
             prev: [0.0; 2],
@@ -356,7 +400,8 @@ impl Link {
             eof: false,
             skipping: false,
             control: true,
-            start_at: PRIME,
+            start_at: sizes.prime,
+            sizes,
             gain: 0.0,
             last: [0.0; 2],
             loud: 0,
@@ -367,7 +412,7 @@ impl Link {
             heard: 0.0,
             stats: Stats { min_fill: usize::MAX, ..Stats::default() },
         };
-        Link { ring: Mutex::new(ring), wav: Mutex::new(wav), sent: AtomicU64::new(0), done: Mutex::new(0), done_cv: Condvar::new(), movies: AtomicU64::new(0), rate, hq: std::sync::atomic::AtomicBool::new(false), movie_rs: Mutex::new(None) }
+        Link { ring: Mutex::new(ring), wav: Mutex::new(wav), sent: AtomicU64::new(0), done: Mutex::new(0), done_cv: Condvar::new(), movies: AtomicU64::new(0), rate, sizes, hq: std::sync::atomic::AtomicBool::new(false), movie_rs: Mutex::new(None) }
     }
 
     /// The ring's rate (frames a second): 48 kHz, or the device's own with AUDIO > MIXING.
@@ -407,7 +452,7 @@ impl Link {
         let n = out.len() / channels;
         if r.control && r.playing {
             r.avg += (r.buf.len() as f64 - r.avg) * (n as f64 / rate / AVG_SECS).min(1.0);
-            r.adj = ((r.avg - TARGET) * ADJ_GAIN).clamp(-ADJ_MAX, ADJ_MAX);
+            r.adj = ((r.avg - self.sizes.target) * self.sizes.gain).clamp(-ADJ_MAX, ADJ_MAX);
         } else {
             r.adj = 0.0;
         }
@@ -545,7 +590,7 @@ impl Link {
         let dropped = r.quiesce();
         r.control = true;
         r.eof = false;
-        r.start_at = PRIME;
+        r.start_at = self.sizes.prime;
         if let Some(w) = self.wav.lock().expect("audio wav lock").as_mut() {
             w.truncate(dropped);
         }
@@ -592,8 +637,8 @@ impl Audio {
         let format = supported.sample_format();
         let config: cpal::StreamConfig = supported.into();
         let (rate, channels) = (config.sample_rate as f64, config.channels as usize);
-        // AUDIO > MIXING: the mix at the device's own rate, or the original 48 kHz.
-        let mix_rate = if o.device_rate { rate } else { RATE };
+        // AUDIO > MIXING: the mix at the device's own rate up to `HQ_MAX`, or the original 48 kHz.
+        let mix_rate = if o.device_rate { hq_rate(rate) } else { RATE };
         let wav = o.wav.as_deref().map(|w| Wav::create(w, mix_rate as u32)).transpose()?;
         let link = Arc::new(Link::new(wav, mix_rate));
         if channels == 0 {
@@ -721,7 +766,7 @@ fn mix(link: Arc<Link>, engine: Arc<Mutex<Engine>>, rx: Receiver<()>) {
     let make = |n: usize, buf: &mut Vec<Frame>| {
         buf.resize(n, [0, 0]);
         engine.lock().expect("sound engine lock").pull_i16(buf);
-        link.push(buf, LIMIT);
+        link.push(buf, link.sizes.limit);
     };
     loop {
         match rx.recv_timeout(WAKE) {
@@ -738,7 +783,7 @@ fn mix(link: Arc<Link>, engine: Arc<Mutex<Engine>>, rx: Receiver<()>) {
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if last.elapsed() >= OVERDUE
-                    && let Some(n) = link.short_of(LOW, TARGET as usize)
+                    && let Some(n) = link.short_of(link.sizes.low, link.sizes.target as usize)
                 {
                     make(n, &mut buf);
                 }

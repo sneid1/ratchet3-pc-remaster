@@ -1063,7 +1063,8 @@ fn plane(v: &mut Vu1) -> Result<(), String> {
 }
 
 /// 0x2300..0x2408: the entering edge's crossing (P + (C - P) t, t = vf31.w / vf25.w, its ST, colour and screen position), made
-/// again a margin further in (vf17.y) while it is still outside; stored at vi5 - 5.., then C after it unless it was the last.
+/// again with t clamped to [0, 1] (vf25.w then 1) while t was outside it, so twice at most; stored at vi5 - 5.., then C after it
+/// unless it was the last.
 fn crossing(v: &mut Vu1, budget: &mut u32) -> Result<(), String> {
     loop {
         step(budget)?;
@@ -1080,15 +1081,18 @@ fn crossing(v: &mut Vu1, budget: &mut u32) -> Result<(), String> {
         v.add::<XYZW>(ACC, v.vf[1], bc(v.vf[0][0]));
         v.madd::<XYZW>(1, v.vf[14], v.q());
         v.mul::<W>(31, v.vf[0], v.q());
+        // FSAND at 0x2360 reads this MUL.w's flags, t < 0: the VU checks no hazard on ACC, so the MADDs at 0x2338 and 0x2350
+        // issue right after the ADDAs they add to, and the three results after this one have not landed. Read as the ADDA.xyw's
+        // (P's ST), as when the MADDs waited for ACC, a texture tiled into negative S never left the loop: in level 27's pipe
+        // fall one run in each of fields 5660 to 5664 spent the whole step budget and was dropped.
+        let f_t = v.last_mac();
         v.add::<XYW>(ACC, v.vf[2], bc(v.vf[0][0]));
-        // FSAND at 0x2360 reads this ADDA's flags (the two results after it have not landed).
-        let f_acc = v.last_mac();
         v.madd::<XYW>(2, v.vf[15], v.q());
         v.mul::<XYZW>(16, v.vf[16], v.q());
         v.div(v.vf[23][0], v.vf[13][3]);
         v.sub::<W>(25, v.vf[0], v.vf[31]);
         let f_sub = v.last_mac();
-        v.fsand_s(1, f_acc);
+        v.fsand_s(1, f_t);
         v.max::<W>(31, v.vf[31], bc(v.vf[0][0]));
         v.st::<XYZW>(v.vi[5].wrapping_sub(5), v.vf[1]);
         let j = clip(v.vf[1], v.vf[1][3]);
@@ -1096,7 +1100,7 @@ fn crossing(v: &mut Vu1, budget: &mut u32) -> Result<(), String> {
         v.lq::<XYZW>(1, v.vi[4].wrapping_sub(10));
         v.add::<XYZW>(3, v.vf[3], v.vf[16]);
         v.st::<XYZW>(v.vi[5].wrapping_sub(4), v.vf[2]);
-        // FSAND at 0x2380: the SUB.w's flags.
+        // FSAND at 0x2380: the SUB.w's flags, 1 - t < 0.
         v.fsand_s(14, f_sub);
         v.add::<W>(13, v.vf[2], bc(v.vf[0][0]));
         v.mul::<XYZ>(13, v.vf[13], v.q());
