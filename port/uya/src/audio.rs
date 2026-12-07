@@ -38,7 +38,7 @@ use crate::snd::Engine;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::collections::VecDeque;
 use std::io::{Seek, SeekFrom, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -71,10 +71,10 @@ pub fn wav_header_at(frames: u64, rate: u32) -> [u8; 44] {
 const RATE: f64 = 48000.0;
 /// The fastest HIGH QUALITY mixes at. A faster device (176.4, 192, 384 kHz) gets the mix at its rate divided by the smallest whole
 /// number that brings it to this or under, and the device's read (the windowed sinc) takes it from there (`hq_rate`). The engine's
-/// work grows with the rate, and the game's sound calls take the engine's lock that the mixer thread holds while it mixes a field
-/// (`mix`): at 384 kHz (the report 174534 player's S/PDIF device) a field took eight times the 48 kHz mix's work, and in a fight
-/// on Marcadia the game's code ran past 165 of 300 fields, 77 of them cut off right after a sound call of its per-field sound
-/// update (func_0039EE68), and drew 138 frames of the 300.
+/// work grows with the rate: at 384 kHz (the report 174534 player's S/PDIF device) a field took eight times the 48 kHz mix's work,
+/// and while the game's sound calls still waited for the mixer to finish a field (`mix`), in a fight on Marcadia the game's code
+/// ran past 165 of 300 fields, 77 of them cut off right after a sound call of its per-field sound update (func_0039EE68), and
+/// drew 138 frames of the 300.
 const HQ_MAX: f64 = 96000.0;
 /// The sizes below are frames of the 48 kHz mix; a ring made at another rate holds the same time (`Sizes`).
 /// Frames in the ring before the device starts (or starts again after an underrun): about four fields.
@@ -109,6 +109,10 @@ const LOW: usize = 1200;
 const OVERDUE: Duration = Duration::from_millis(25);
 /// The last 100 ms the device played (`Ring::heard_lately`).
 const HEARD: usize = 4800;
+/// The mix is made a part at a time (16 frames, a third of a millisecond): after each the mixer lets go of the engine's lock if a
+/// sound call of the game waits for it, and takes it back only once no call has been made for `CALLS_GAP` (`mix`, `call_lock`).
+const PART: usize = 16;
+const CALLS_GAP: Duration = Duration::from_micros(100);
 
 /// HIGH QUALITY's mix rate for a device at `device` frames a second (`HQ_MAX`).
 fn hq_rate(device: f64) -> f64 {
@@ -129,13 +133,14 @@ struct Sizes {
     heard: u64,
     /// `ADJ_GAIN` per frame of the ring.
     gain: f64,
+    part: usize,
 }
 
 impl Sizes {
     fn at(rate: f64) -> Sizes {
         let k = rate / RATE;
         let n = |f: usize| (f as f64 * k).round() as usize;
-        Sizes { prime: n(PRIME), resume: n(MOVIE_RESUME), target: TARGET * k, limit: n(LIMIT), low: n(LOW), heard: n(HEARD) as u64, gain: ADJ_GAIN / k }
+        Sizes { prime: n(PRIME), resume: n(MOVIE_RESUME), target: TARGET * k, limit: n(LIMIT), low: n(LOW), heard: n(HEARD) as u64, gain: ADJ_GAIN / k, part: n(PART) }
     }
 }
 
@@ -748,6 +753,38 @@ impl Drop for Audio {
     }
 }
 
+/// Sound calls of the game waiting for the engine's lock, and when the last one took it (`EPOCH`'s nanoseconds).
+static CALLERS: AtomicU32 = AtomicU32::new(0);
+static LAST_CALL: AtomicU64 = AtomicU64::new(0);
+static EPOCH: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+
+/// The engine's lock for a sound call of the game (`mix`: the mixer lets go of it after its part). The call's thread spins for it:
+/// it has its core to itself and waits a part at most.
+pub fn call_lock(engine: &Mutex<Engine>) -> Result<MutexGuard<'_, Engine>, String> {
+    CALLERS.fetch_add(1, Ordering::SeqCst);
+    let g = loop {
+        match engine.try_lock() {
+            Ok(g) => break Ok(g),
+            Err(std::sync::TryLockError::WouldBlock) => std::hint::spin_loop(),
+            Err(std::sync::TryLockError::Poisoned(_)) => break Err("the sound engine's lock is poisoned (the mixer thread panicked)".to_string()),
+        }
+    };
+    LAST_CALL.store(EPOCH.elapsed().as_nanos() as u64, Ordering::SeqCst);
+    CALLERS.fetch_sub(1, Ordering::SeqCst);
+    g
+}
+
+/// The mixer waits while a sound call of the game waits for the engine's lock or one was made in the last `CALLS_GAP`.
+fn calls_done() {
+    loop {
+        let since = (EPOCH.elapsed().as_nanos() as u64).saturating_sub(LAST_CALL.load(Ordering::SeqCst));
+        if CALLERS.load(Ordering::SeqCst) == 0 && since >= CALLS_GAP.as_nanos() as u64 {
+            return;
+        }
+        std::thread::yield_now();
+    }
+}
+
 /// The mixer thread: each field's frames, pulled from the engine and put in the ring (a field is 1001 / 60000 s: 800.8 frames);
 /// and between fields, every `WAKE`, the frames a ring below `LOW` needs to be back at `TARGET` while the game's sound plays and
 /// the field has run past `OVERDUE`. So a
@@ -759,13 +796,31 @@ impl Drop for Audio {
 /// from one field to the next instead of 4: each field's sound calls landed up to a field early or late, and a sound the game
 /// starts again and again (Veldin's background gunfire, 6 a second) came out in uneven bursts (the report 159190 player:
 /// "buggy shooting sound in the background on the first few planets").
+///
+/// The game's calls go first: the frames are made a part (`PART`) at a time, and the mixer lets go of the engine after the part a
+/// sound call of the game came to wait for it in, and takes it back once no call has waited or been made for `CALLS_GAP` (the
+/// game's per-field sound update makes its calls one after another). A field's mix starts when the game's field ends, and a game
+/// running late starts its next field at once: held for the whole mix, the lock kept that field's first sound call waiting until
+/// the mix was done. On a laptop at 96 kHz with HIGH QUALITY (the report 185813 player's i7-11375H) the mix took a large part of
+/// a field, and in Veldin's fights the game's code ran past 92 to 159 of 300 fields. A call made while a field's frames are being
+/// mixed lands between two of their parts.
 fn mix(link: Arc<Link>, engine: Arc<Mutex<Engine>>, rx: Receiver<()>) {
     raise_priority();
     let (mut fields, mut made, mut last) = (0u64, 0u64, Instant::now());
     let mut buf: Vec<Frame> = Vec::new();
     let make = |n: usize, buf: &mut Vec<Frame>| {
         buf.resize(n, [0, 0]);
-        engine.lock().expect("sound engine lock").pull_i16(buf);
+        let mut parts = buf.chunks_mut(link.sizes.part).peekable();
+        while parts.peek().is_some() {
+            calls_done();
+            let mut e = engine.lock().expect("sound engine lock");
+            while let Some(part) = parts.next() {
+                e.pull_i16(part);
+                if CALLERS.load(Ordering::SeqCst) > 0 {
+                    break;
+                }
+            }
+        }
         link.push(buf, link.sizes.limit);
     };
     loop {

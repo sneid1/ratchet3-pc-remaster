@@ -48,11 +48,20 @@ impl crate::snd::rpc::Host for SndHost<'_> {
     }
 }
 
+/// The game's sound calls since the last 300-field line, the nanoseconds they waited for the engine's lock (the mixer thread
+/// holds it while it makes the frames: `audio::mix`), and the longest wait.
+static SND_WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
 impl uyart::iop::Sound for SndModule {
     fn call(&mut self, host: &mut dyn uyart::iop::SoundHost, sid: u32, fno: u32, send: &[u8]) -> Result<Vec<u8>, String> {
         // The call's disc reads are made before the engine's lock is taken: the mixer thread makes the device's frames through it.
         let ahead = crate::snd::rpc::prefetch(&mut SndHost { host: &mut *host, ahead: Default::default() }, &self.0, sid, fno, send)?;
-        let mut e = self.0.lock().map_err(|_| "the sound engine's lock is poisoned (the mixer thread panicked)")?;
+        let t = Instant::now();
+        let mut e = crate::audio::call_lock(&self.0)?;
+        let waited = t.elapsed().as_nanos() as u64;
+        SND_WAITS[0].fetch_add(1, Ordering::Relaxed);
+        SND_WAITS[1].fetch_add(waited, Ordering::Relaxed);
+        SND_WAITS[2].fetch_max(waited, Ordering::Relaxed);
         let stops = e.stops();
         let r = e.call(&mut SndHost { host, ahead }, sid, fno, send)?;
         if e.stops() != stops {
@@ -1359,6 +1368,8 @@ pub(super) fn game(iso: &str, (presses, clicks, warps, mice): (&[(u64, u16, u64)
             // Each kick's own work once (a kick an end handler makes inside another is not in that one's), and the end handlers' game
             // code apart (`uyart::hw::kick_timed`).
             let costs = format!("; a field: DMA kicks {}, the DMA end handlers' game code in them {:.2} ms; VU0 microprogram runs {}; turns passed between the game's threads and the host {:.1} ({:.2} ms from a turn given to its thread running)", if kicks.is_empty() { "none".into() } else { kicks.join(", ") }, p.handlers * ee, if progs.is_empty() { "none".into() } else { progs.join(", ") }, field(p.turns.0), p.turns.1 * ee);
+            let waits = SND_WAITS.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
+            let costs = format!("{costs}; the game's sound calls {:.1} ({:.2} ms waiting for the mixer's hold on the sound engine, at most {:.2} ms)", field(waits[0]), ms(waits[1]), waits[2] as f64 / 1e6);
             let costs = match uyart::hw::kick_check() {
                 Some([chains, differ, streams, events]) => format!("{costs}; UYA_KICK_CHECK: {chains} chains built both ways, {differ} differ; the GS events of {streams} VIF1 kicks found both ways, {events} differ"),
                 None => costs,

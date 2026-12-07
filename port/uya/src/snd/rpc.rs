@@ -146,7 +146,7 @@ pub fn prefetch(host: &mut dyn Host, engine: &std::sync::Mutex<Engine>, sid: u32
                 // Which clips the call will read comes from the engine (a look under its lock, not the reads): a stale answer, from
                 // an earlier command of the same batch, only leaves a read to the call or one made for nothing.
                 let end = rec.disc_sectors();
-                let clips = engine.lock().map_err(|_| "the sound engine's lock is poisoned (the mixer thread panicked)")?.stream_clips(args, end);
+                let clips = crate::audio::call_lock(engine)?.stream_clips(args, end);
                 for (lba, ring) in clips {
                     let _ = super::stream::read_clip(rec, lba, ring);
                 }
