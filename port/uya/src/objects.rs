@@ -3215,20 +3215,29 @@ impl Ties {
         draws.draws.clear();
         draws.ranges.clear();
         draws.base = b0.corners;
-        // The range's instances nearest the camera first (their place, row 3 of the matrix): a tie in front of another then
-        // takes its pixels before the farther one is drawn there, and the GPU's depth test drops the farther one's pixels before
-        // its pixel program runs. The game's own order drew Marcadia's ties 3.5 times a pixel; nearest first, the ties' pass
-        // 2.01 -> 1.42 ms (5760 lines, the Steam Deck player's settings, issue #11), its picture the same. Where see-through
-        // texels lie over a farther tie, which one they blend over can differ (Florana's treetops).
+        // The range's instances the game lists, nearest the camera first: by their place's depth along the view (row 3 of the
+        // matrix), which is what the depth test compares. A tie in front of another then takes its pixels before the farther one
+        // is drawn there, and the GPU's depth test drops the farther one's pixels before its pixel program runs. The game's own
+        // order drew Marcadia's ties 3.5 times a pixel; nearest first, the ties' pass 2.01 -> 1.42 ms (5760 lines, the Steam Deck
+        // player's settings, issue #11). Where see-through texels lie over a farther tie, which one they blend over can differ
+        // (Florana's treetops).
+        // At one depth the game's order stands (its list's, `room.listed`): the depth test (GEQUAL, as the GS's) lets the later of
+        // two pixels at one depth replace the first, so where ties lie in one plane the one the game draws later shows. Level 33's
+        // backdrop cards are such ties: 580 (scale 4.23) and 581 (2.51) at y 107.23, which the vid-comic camera looks straight
+        // along. The game lists 581 before 580, so 580's city shows; nearest first by distance, 580 came first once the camera
+        // passed x 142.6, and 581's smaller city covered it (issue #21).
         room.nearest.clear();
-        for i in range.clone() {
+        for (place, &i) in room.listed.iter().enumerate() {
+            if !range.contains(&i) {
+                continue;
+            }
             let m = mats + 64 * i + 48;
             let d = [rd_f32(ram, m)? - cam.eye[0], rd_f32(ram, m + 4)? - cam.eye[1], rd_f32(ram, m + 8)? - cam.eye[2]];
-            room.nearest.push((d[0] * d[0] + d[1] * d[1] + d[2] * d[2], i));
+            room.nearest.push((d[0] * cam.forward[0] + d[1] * cam.forward[1] + d[2] * cam.forward[2], place, i));
         }
         room.nearest.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         for n in 0..room.nearest.len() {
-            let i = room.nearest[n].1;
+            let i = room.nearest[n].2;
             let (c, lod, k, runs) = match instance(i)? {
                 None => continue,
                 Some(Instance::Unsent) => {
@@ -3624,8 +3633,9 @@ pub(crate) struct TieRoom {
     up: Vec<TieCorner>,
     spans: Vec<usize>,
     rebuilt: Vec<usize>,
-    /// The range's instances, nearest the camera first (squared distance, instance: `Ties::frame`).
-    nearest: Vec<(f32, usize)>,
+    /// The range's listed instances, nearest the camera first (depth along the view, place in the game's list, instance:
+    /// `Ties::frame`).
+    nearest: Vec<(f32, usize, usize)>,
     /// The game's list by instance (`Ties::frame`), the instances it set, `tievu::decide`'s flags and room, and the frame's draws.
     record_of: Vec<Option<usize>>,
     listed: Vec<usize>,

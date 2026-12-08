@@ -1010,14 +1010,21 @@ pub(super) fn game(iso: &str, (presses, clicks, warps, mice): (&[(u64, u16, u64)
         select_was = select;
         input.lock().expect("input lock").kbm.lock().expect("input lock").notice = notice;
         menus.main_menu_items(&mut m.ram[..RAM], m.iop.has_save());
-        // A new profile on an integrated GPU: RESOLUTION 720P, as the player's change would be (`play::INTEGRATED_720`).
-        let integrated = crate::play::INTEGRATED_720.swap(false, Ordering::Relaxed).then(|| {
+        // A new profile on a Steam Deck: the STEAM DECK preset (`play::DECK_PRESET`); on another integrated GPU: RESOLUTION 720P
+        // (`play::INTEGRATED_720`). Either as the player's change would be.
+        let deck = crate::play::DECK_PRESET.swap(false, Ordering::Relaxed);
+        let integrated = crate::play::INTEGRATED_720.swap(false, Ordering::Relaxed);
+        let picked = (deck || integrated).then(|| {
             let mut s = menus.settings;
-            s.values[crate::settings::index("resolution")] = crate::settings::HEIGHTS.iter().position(|&h| h == 720).expect("720 among the heights") as u8;
+            if deck {
+                s.set_preset(crate::settings::STEAM_DECK);
+            } else {
+                s.values[crate::settings::index("resolution")] = crate::settings::HEIGHTS.iter().position(|&h| h == 720).expect("720 among the heights") as u8;
+            }
             menus.settings = s;
             s
         });
-        if let Some(s) = menus.before(&mut m.ram[..RAM], pointer, &mut pad, &answers, &presses, pad_kind).or(integrated) {
+        if let Some(s) = menus.before(&mut m.ram[..RAM], pointer, &mut pad, &answers, &presses, pad_kind).or(picked) {
             println!("play: field {f}: settings {s}");
             s.save(&format!("{profile}/settings.txt"))?;
             audio.set_hq(s.get("audio_mixing") == 1);

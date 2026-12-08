@@ -1442,8 +1442,8 @@ impl Menus {
         let s = &mut self.settings;
         match rows[sel as usize] {
             Item::Preset => {
-                let k = PRESETS.len() as i32;
-                // From CUSTOM, Right takes ORIGINAL and Left ULTRA.
+                let k = crate::settings::offered() as i32;
+                // From CUSTOM, Right takes ORIGINAL and Left the last (ULTRA, or STEAM DECK on a Deck).
                 let at = s.preset().map_or(if step > 0 { -1 } else { k }, |p| p as i32);
                 s.set_preset((at + step).rem_euclid(k) as usize);
             }
@@ -1688,6 +1688,7 @@ impl Menus {
         let about = match (self.capture, sel) {
             (Some((a, _)), Item::Key(_)) => format!("Press the key or mouse button for {} (clicking its slot: the left button). Esc cancels.", bindings::ACTIONS[a].name),
             (Some((b, _)), _) => format!("Press the controller button for {}: it swaps with the one there. Esc or a click leaves it.", bindings::PAD[b].1),
+            (None, Item::Preset) if crate::settings::on_deck() => "Sets every graphics option at once. Steam Deck: fullscreen at the screen's own 800 lines, made to hold 60 frames a second on the Deck.".to_string(),
             (None, Item::Preset) => "Sets every graphics option at once. Original is the game as it was on the PS2; Ultra is every option at its highest.".to_string(),
             // FRAME GENERATION: why it cannot run on this PC, when it cannot.
             (None, Item::Opt(i)) if OPTS[i].key == "frame_generation" => match crate::streamline::status() {

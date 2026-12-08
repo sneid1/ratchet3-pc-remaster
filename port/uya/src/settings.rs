@@ -416,9 +416,52 @@ const FOV_DEGREES: [f32; 5] = [0.0, 70.0, 90.0, 100.0, 110.0];
 /// The game's vertical half-angle tangent in play (0.62 x 0.775) times 16/9: the horizontal tangent at 16:9 of its own view.
 const TAN_16_9: f32 = 0.4805 * 16.0 / 9.0;
 
-/// The quality presets at the top of GRAPHICS; a page whose values are none of them shows CUSTOM.
-pub const PRESETS: [&str; 5] = ["ORIGINAL", "LOW", "MEDIUM", "HIGH", "ULTRA"];
+/// The quality presets at the top of GRAPHICS; a page whose values are none of them shows CUSTOM. STEAM DECK (`DECK`) is offered
+/// on a Steam Deck only (`on_deck`).
+pub const PRESETS: [&str; 6] = ["ORIGINAL", "LOW", "MEDIUM", "HIGH", "ULTRA", "STEAM DECK"];
+pub const STEAM_DECK: usize = 5;
 pub const CUSTOM: &str = "CUSTOM";
+
+/// The STEAM DECK preset (public issue #12, "a Steam Deck mode that keeps performance locked to 60fps"): the options it sets, as
+/// `settings.txt` names them; every GRAPHICS option a preset sets is here, and the display's mode and resolution besides. A new
+/// profile on a Deck starts at it (`play.rs`). Under Proton the game shows each of its frames as it is drawn, at most 60 a
+/// second (`play.rs` `VBlank::open`: Wine's gdi32 has no vertical blank wait), stepping to 30 a second only when the frame
+/// builder or the GPU takes more than 95 % of a field (`Plain::cadence`), so the preset is what keeps the picture inside it.
+/// The Deck's own play.log (issue #11, v0.4.1, 800P with LOW's effects: ambient occlusion, water reflections, light shafts and
+/// shadows LOW) took the GPU 12.6 to 14.3 ms a picture on Florana (17 to 18 in 9 of 10), at the edge of 60 a second; its
+/// heavier stretches dropped to 30. This PC's stand-in for the Deck's GPU (the RTX 5070 Ti drawing 6400 lines at 16:10, 64
+/// times the Deck's pixels; Florana's start, paced, the plain path at 60 Hz) is slower than the Deck at those settings: 19.1
+/// ms a picture with v0.4.0, 18.9 with v0.4.6, 30 a second. With the effects off it takes 10.8 ms (10.9 in 9 of 10) and holds
+/// 60 a second, 0 of 582 pictures late; the frame builder's 4.3 to 4.8 ms a frame (9 in 10) went to 3.0 to 3.3. 800P is the
+/// Deck's screen's own lines, the picture shown as drawn; fullscreen, so that the window is not drawn smaller than the screen
+/// and brought up to it.
+const DECK: &[(&str, &str)] = &[
+    ("display", "fullscreen"),
+    ("resolution", "800"),
+    ("texture_filtering", "2x"),
+    ("ambient_occlusion", "off"),
+    ("water_reflections", "off"),
+    ("light_shafts", "off"),
+    ("rift_apart_surfaces", "auto"),
+    ("lighting", "vertex"),
+    ("shadows", "off"),
+];
+
+/// The game runs on a Steam Deck (`play.rs`, `found_deck`): the STEAM DECK preset is offered.
+static ON_DECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn found_deck() {
+    ON_DECK.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn on_deck() -> bool {
+    ON_DECK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The presets the GRAPHICS page offers, in the order its preset row steps through them: STEAM DECK only on a Deck.
+pub fn offered() -> usize {
+    if on_deck() { PRESETS.len() } else { STEAM_DECK }
+}
 
 const N: usize = OPTIONS.len();
 
@@ -504,23 +547,32 @@ impl Settings {
         if deg == 0.0 { 1.0 } else { (deg.to_radians() / 2.0).tan() / TAN_16_9 }
     }
 
-    /// The preset the GRAPHICS options are at, if they are at one (None: CUSTOM).
+    /// The preset the options are at, if they are at one of those offered (None: CUSTOM). STEAM DECK first: it sets more than
+    /// the GRAPHICS options.
     pub fn preset(&self) -> Option<usize> {
-        (0..PRESETS.len()).find(|&p| OPTIONS.iter().zip(self.values).all(|(o, v)| o.presets.is_none() || v == Settings::at_preset(o, p)))
+        let at = |p: usize| OPTIONS.iter().zip(self.values).all(|(o, v)| Settings::at_preset(o, p).is_none_or(|x| x == v));
+        (on_deck() && at(STEAM_DECK)).then_some(STEAM_DECK).or_else(|| (0..STEAM_DECK).find(|&p| at(p)))
     }
 
-    fn at_preset(o: &Opt, p: usize) -> u8 {
+    /// Option `o`'s value at preset `p`; None: `p` leaves it as it is.
+    fn at_preset(o: &Opt, p: usize) -> Option<u8> {
+        if p == STEAM_DECK {
+            let v = DECK.iter().find(|(k, _)| *k == o.key).map(|(_, v)| o.values.iter().position(|(f, _)| f == v).unwrap_or_else(|| panic!("settings: STEAM DECK's {} = {v} is not one of its values", o.key)) as u8);
+            assert!(v.is_some() || o.presets.is_none(), "settings: STEAM DECK has no value for {}", o.key);
+            return v;
+        }
         match (p, o.presets) {
-            (0, _) | (_, None) => 0,
-            (p, Some(l)) => l[p - 1],
+            (_, None) => None,
+            (0, Some(_)) => Some(0),
+            (p, Some(l)) => Some(l[p - 1]),
         }
     }
 
-    /// Every GRAPHICS option to preset `p`'s value.
+    /// Every option preset `p` sets to its value there: the GRAPHICS options, and with STEAM DECK the display's too.
     pub fn set_preset(&mut self, p: usize) {
         for (v, o) in self.values.iter_mut().zip(OPTIONS) {
-            if o.presets.is_some() {
-                *v = Settings::at_preset(o, p);
+            if let Some(x) = Settings::at_preset(o, p) {
+                *v = x;
             }
         }
     }

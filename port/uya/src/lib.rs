@@ -245,7 +245,7 @@ fn shell_data_off() {
 /// [--set KEY=VALUE,...] [--prompts DEVICE [--profile DIR]] [--frames-dir DIR] [--screen]` (`a[0]` is the command's name): the native picture of a RAM dump of that level (`uya play`
 /// with UYA_RAM_AT, or the reference's `uyaref frames --ram-dir`), with the frame's jobs saved beside it (ramNNNNN.bin,
 /// jobsNNNNN.bin); several dumps are drawn in turn by one renderer (what a frame keeps for the next, the display buffer and a
-/// grabbed frame, carries on) and the last is saved. `--frames-dir` also saves every frame in sequence. `--preset` (original, low, medium, high, ultra) and `--set` (keys and values
+/// grabbed frame, carries on) and the last is saved. `--frames-dir` also saves every frame in sequence. `--preset` (original, low, medium, high, ultra, "steam deck") and `--set` (keys and values
 /// as `settings.txt` writes them, after the preset) choose the graphics options (`settings::OPTIONS`); without them each is at
 /// its default: off, the game's picture, but for UPDATED TEXTURES, the standard game, at AUTO (the level for this GPU's memory,
 /// `enhance::auto_textures`; `--set rift_apart_surfaces=off` draws the picture without them, `=max` with every one at its size). `--screen` draws the dumps as front end frames (below), each frame's count of what it could not
@@ -267,7 +267,7 @@ pub fn redraw(a: &[String]) -> Result<(), String> {
     let mut options = settings::Settings::default();
     if let Some(i) = a.iter().position(|x| x == "--preset") {
         let name = a.get(i + 1).ok_or("uya native: --preset NAME")?;
-        options.set_preset(settings::PRESETS.iter().position(|p| p.eq_ignore_ascii_case(name)).ok_or_else(|| format!("uya native: --preset {name} (original, low, medium, high, ultra)"))?);
+        options.set_preset(settings::PRESETS.iter().position(|p| p.eq_ignore_ascii_case(name)).ok_or_else(|| format!("uya native: --preset {name} (original, low, medium, high, ultra, \"steam deck\")"))?);
     }
     if let Some(i) = a.iter().position(|x| x == "--set") {
         options.set_pairs(a.get(i + 1).ok_or("uya native: --set KEY=VALUE,...")?)?;

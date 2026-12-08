@@ -439,9 +439,9 @@ impl App {
         // A new profile on a screen 800 lines high (the Steam Deck's 1280 x 800): RESOLUTION 800P, the screen's own lines. The
         // v0.3.0 Deck player drew 1080P there, 1.8 times the screen's pixels brought down to it (issue #11), and a new profile
         // on its integrated GPU would have had 720P brought up to it (`INTEGRATED_720`, then not set: the screen's own is taken).
+        // On a Deck the renderer then gives the profile the STEAM DECK preset (`DECK_PRESET`).
         if NEW_PROFILE.load(Ordering::Relaxed) && monitor.size().height == 800 {
             settings.values[crate::settings::index("resolution")] = crate::settings::HEIGHTS.iter().position(|&h| h == 800).expect("800 among the heights") as u8;
-            NEW_PROFILE.store(false, Ordering::Relaxed);
             println!("play: {} is 800 lines high: a new profile's RESOLUTION is 800P", monitor.name().unwrap_or_default());
         }
         // The update check (`update.rs`), in a thread of its own while the game starts.
@@ -611,7 +611,8 @@ impl App {
     /// it at its size). Nothing else moves the window: a change of resolution or of any other setting leaves it where it is.
     fn display(&mut self, full: bool) {
         let Some(w) = self.window.clone() else { return };
-        if full == self.fullscreen {
+        // A hidden run's window stays as it opened (`start`): fullscreen (a new profile's STEAM DECK preset) would show it.
+        if full == self.fullscreen || (self.o.control && std::env::var_os("UYA_CONTROL_HIDDEN").is_some()) {
             return;
         }
         self.fullscreen = full;
@@ -771,14 +772,29 @@ impl ApplicationHandler<Event> for App {
     }
 }
 
-/// A new profile (no settings.txt when the game started, no --height): once the renderer knows its GPU, an integrated one
-/// starts at 720P (`INTEGRATED_720`, which the game thread applies as the player's own change of the setting would be applied,
-/// saved and shown on the settings page: `rtgame.rs`). 1080 was more than such a GPU draws at 60 (a v0.1.3 player's Ryzen 5
-/// 4600G drew Veldin at 20 to 22 pictures a second at 1080), and the picture is brought up to the window edge-directed
+/// A new profile (no settings.txt when the game started, no --height): once the renderer knows its GPU, a Steam Deck starts at
+/// the STEAM DECK preset (`DECK_PRESET`, `steam_deck`), and another integrated GPU at 720P unless the screen's own 800P was
+/// taken (`INTEGRATED_720`); the game thread applies either as the player's own change of the settings would be applied, saved
+/// and shown on the settings page (`rtgame.rs`). 1080 was more than such a GPU draws at 60 (a v0.1.3 player's Ryzen 5 4600G
+/// drew Veldin at 20 to 22 pictures a second at 1080), and the picture is brought up to the window edge-directed
 /// (`Screen::window_copy`). The renderer's own adapter is asked, not one found before it: Streamline must choose the Vulkan
 /// loader before any instance is made (`streamline::load`).
 pub(crate) static NEW_PROFILE: AtomicBool = AtomicBool::new(false);
 pub(crate) static INTEGRATED_720: AtomicBool = AtomicBool::new(false);
+pub(crate) static DECK_PRESET: AtomicBool = AtomicBool::new(false);
+
+/// What says the game runs on a Steam Deck, if anything does (public issue #12): Steam's `SteamDeck=1` in the game's environment
+/// (Steam sets it for what it starts on a Deck; Proton passes the environment on to the game), or the Deck's GPU, AMD's VANGOGH
+/// APU, by the name its driver gives it: "AMD VANGOGH" under Proton (issue #11's play.log), "AMD Custom GPU 0405 (RADV VANGOGH)"
+/// from Mesa on Linux, "AMD Custom GPU 0405" (the LCD model) or "0932" (the OLED) from AMD's Windows driver. No other PC has
+/// that GPU, so it also finds a Deck the game was started on outside Steam.
+fn steam_deck(gpu: &wgpu::AdapterInfo) -> Option<String> {
+    if std::env::var("SteamDeck").is_ok_and(|v| v == "1") {
+        return Some("SteamDeck=1 in its environment".into());
+    }
+    let name = gpu.name.to_ascii_uppercase();
+    ["VANGOGH", "CUSTOM GPU 0405", "CUSTOM GPU 0932"].iter().any(|n| name.contains(n)).then(|| format!("its GPU, {}", gpu.name))
+}
 
 /// The renderer thread: each frame drawn and handed to the presenter (`present`), which shows it in the window.
 #[allow(clippy::too_many_arguments)]
@@ -826,9 +842,20 @@ fn render(iso: &str, height: u32, settings: crate::settings::Settings, atlas: &s
     let mut applied = settings;
     let mut native = crate::native::Native::open(iso, height)?;
     let gpu = native.gpu().1.get_info();
-    if NEW_PROFILE.load(Ordering::Relaxed) && gpu.device_type == wgpu::DeviceType::IntegratedGpu {
-        println!("play: {} is an integrated GPU: a new profile's RESOLUTION is 720P", gpu.name);
-        INTEGRATED_720.store(true, Ordering::Relaxed);
+    let deck = steam_deck(&gpu);
+    if let Some(why) = &deck {
+        crate::settings::found_deck();
+        println!("play: a Steam Deck ({why}): the GRAPHICS page offers the STEAM DECK preset");
+    }
+    let default_height = settings.get("resolution") == crate::settings::OPTIONS[crate::settings::index("resolution")].default;
+    if NEW_PROFILE.load(Ordering::Relaxed) {
+        if deck.is_some() {
+            println!("play: a new profile on a Steam Deck: the STEAM DECK preset");
+            DECK_PRESET.store(true, Ordering::Relaxed);
+        } else if gpu.device_type == wgpu::DeviceType::IntegratedGpu && default_height {
+            println!("play: {} is an integrated GPU: a new profile's RESOLUTION is 720P", gpu.name);
+            INTEGRATED_720.store(true, Ordering::Relaxed);
+        }
     }
     // The options again where this GPU has no DLSS (`dlss::unavailable`, known now the device is made): DLSS off, and with it the
     // ray-traced options (`Settings::constrain`), whatever the profile's file says (a profile brought from an RTX PC).
