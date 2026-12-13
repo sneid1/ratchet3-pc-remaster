@@ -85,6 +85,11 @@ pub struct Core {
     /// 16 texture index bytes, func_L01_00423E10 at 0x423E8C) and each one's class data (None when its offset is 0).
     pub moby_classes: Vec<ClassRecord>,
     pub mobys: Vec<Option<crate::moby::MobyClass>>,
+    /// Per moby class record, its textures through each of its palettes (`MobyClass::palettes`): variant v's texture t (the
+    /// moby texture of the record's byte t) as the GS samples it once func_L01_00437C88 has uploaded variant v to the texture's
+    /// palette slot (func_L01_00424048 at 0x4241F8 fills slot t with the palette block of the record's byte t). Empty for a class
+    /// without palettes.
+    pub moby_variants: Vec<Vec<Vec<Texture>>>,
     /// The sky (index word 4; 0 in level 23, which has none).
     pub sky: Option<crate::coremisc::Sky>,
     /// The level chunks' terrains get their visibility keys through the gameplay block's pairs (`terrain::ZoneKeys::Indexed`); false:
@@ -261,6 +266,7 @@ pub fn split(t: &mut Tracker, root: &mut Node, offsets: &[(u64, &'static str)], 
     let mut tie_textures = None;
     let mut shrub_textures = None;
     let mut moby_textures = None;
+    let mut texture_data = None;
     let mut sky = None;
     let mut effect_textures = None;
     let mut quad_textures = None;
@@ -291,6 +297,7 @@ pub fn split(t: &mut Tracker, root: &mut Node, offsets: &[(u64, &'static str)], 
             tie_textures = Some(table(2, "tie")?);
             shrub_textures = Some(table(3, "shrub")?);
             moby_textures = Some(table(1, "moby")?);
+            texture_data = Some(data);
             continue;
         }
         if kind.starts_with("terrain") {
@@ -379,6 +386,31 @@ pub fn split(t: &mut Tracker, root: &mut Node, offsets: &[(u64, &'static str)], 
             o => moby_data.remove(&o).map(Some).ok_or_else(|| format!("moby class record {r}: no class data at core offset {o:#x}")),
         })
         .collect::<Result<Vec<_>, String>>()?;
+    let data = texture_data.ok_or("the core index gives no texture data")?;
+    let moby_records: Vec<&TexRecord> = textures.iter().filter(|r| r.table == 1).collect();
+    let moby_variants = moby_classes
+        .iter()
+        .zip(&mobys)
+        .enumerate()
+        .map(|(k, (rec, c))| {
+            let Some(c) = c else { return Ok(Vec::new()) };
+            let (hi, lo) = ((c.header.palettes >> 4) as usize, (c.header.palettes & 15) as usize);
+            (0..lo)
+                .map(|v| {
+                    (0..hi)
+                        .map(|t| {
+                            let n = rec.textures[t] as usize;
+                            if n == 0xff {
+                                return Err(format!("moby class record {k}: palette texture {t} has no texture record (0xFF)"));
+                            }
+                            let r = moby_records.get(n).ok_or_else(|| format!("moby class record {k}: palette texture {t} names moby texture {n} of {}", moby_records.len()))?;
+                            texture_through(r, data, idx, gs, gs_images, Some(&c.palettes[t * lo + v])).map_err(|e| format!("moby class record {k}: texture {t} through palette variant {v}: {e}"))
+                        })
+                        .collect::<Result<Vec<_>, String>>()
+                })
+                .collect::<Result<Vec<_>, String>>()
+        })
+        .collect::<Result<Vec<_>, String>>()?;
     let ties = tie_classes
         .iter()
         .enumerate()
@@ -398,7 +430,7 @@ pub fn split(t: &mut Tracker, root: &mut Node, offsets: &[(u64, &'static str)], 
     let effect_textures = effect_textures.ok_or("the core index gives no region at word 0x19")?;
     let quad_textures = quad_textures.ok_or("the core index gives no region at word 0x1A")?;
     let quad_region = quad_region.expect("set with the region's textures");
-    Ok(Core { effect_textures, quad_textures, quad_region, terrain, terrain_textures, tie_textures, shrub_textures, moby_textures, tie_classes, shrub_classes, shrubs, ties, moby_classes, mobys, sky, level_chunk_keys, has_grid, special_textures })
+    Ok(Core { effect_textures, quad_textures, quad_region, terrain, terrain_textures, tie_textures, shrub_textures, moby_textures, tie_classes, shrub_classes, shrubs, ties, moby_classes, mobys, moby_variants, sky, level_chunk_keys, has_grid, special_textures })
 }
 
 /// A 16 x 16 PSMCT32 palette image the GS reads as CSM1: entry i is at texel j (index bits 3 and 4 swapped). RGBA, alpha as stored
@@ -485,6 +517,12 @@ pub fn special_textures(idx: &[u8], gs: &[u8], gs_images: &[crate::hud::GsRamIma
 /// offset / 256 (Veldin: base block 0xF00, record 16's offset 0xA400 gives block 0x1190, the block the traced frame's GS
 /// samples for Ratchet's helmet), PSM 0x1B (PSMT8H), one level; its texels are that image's.
 pub fn texture(r: &TexRecord, data: &[u8], idx: &[u8], gs: &[u8], gs_images: &[crate::hud::GsRamImage]) -> Result<Texture, String> {
+    texture_through(r, data, idx, gs, gs_images, None)
+}
+
+/// `texture`, through `palette` (256 colours in index order) in place of the one at the record's GS block when given: a moby
+/// class's palette variant, which func_L01_00437C88 uploads to that block (`MobyClass::palettes`).
+fn texture_through(r: &TexRecord, data: &[u8], idx: &[u8], gs: &[u8], gs_images: &[crate::hud::GsRamImage], palette: Option<&[[u8; 4]]>) -> Result<Texture, String> {
     let (w, h) = (r.width as usize, r.height as usize);
     let at_block = |blk: i16, what: &str| -> Result<&crate::hud::GsRamImage, String> {
         gs_images.iter().find(|g| blk >= 0 && g.offset == blk as usize * 0x100).ok_or_else(|| format!("{what} at GS block {blk} is no image of the GS RAM table"))
@@ -493,7 +531,10 @@ pub fn texture(r: &TexRecord, data: &[u8], idx: &[u8], gs: &[u8], gs_images: &[c
     if !pal.clut {
         return Err(format!("palette at GS block {} is an 8-bit image", r.palette));
     }
-    let colours = clut_colours(gs, pal);
+    let colours = match palette {
+        Some(p) => p.to_vec(),
+        None => clut_colours(gs, pal),
+    };
     // A moby record with 0 levels is kept in GS memory as one level (func_L01_00423700 at 0x4237AC builds its TEX0 with PSM
     // 0x1B, PSMT8H, and no mip levels) from the same 8-bit texels.
     if !(0..=4).contains(&r.levels) || (r.levels < 3) != (r.mip2 < 0) || (r.levels < 4) != (r.mip3 < 0) || (r.levels == 0 && r.table != 1) {

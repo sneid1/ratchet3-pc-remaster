@@ -79,6 +79,18 @@ pub trait SoundHost {
 pub struct Pad {
     /// The field's report: buttons (bit set = released, as the pad sends them), sticks, pressures.
     pub report: [u8; 18],
+    /// The actuator table the game set with scePadSetActAlign (cmd 8): for each of the six bytes `scePadSetActDirect` sends, the
+    /// motor it drives (0 the small one, 1 the large one, 0xff none).
+    pub act_align: [u8; 6],
+    /// The motors as padman holds them, from the last scePadSetActDirect the game sent: the small one on or off, the large one's
+    /// strength.
+    pub rumble: Rumble,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Rumble {
+    pub small: bool,
+    pub large: u8,
 }
 
 impl Pad {
@@ -122,7 +134,7 @@ impl Iop {
             disc,
             files: v.files,
             ram: vec![0u8; IOP_RAM],
-            pad: Pad { report: idle },
+            pad: Pad { report: idle, act_align: [0xff; 6], rumble: Rumble::default() },
             memcard: None,
             sound: None,
             ee_rbuf: None,
@@ -439,8 +451,16 @@ fn serve(c: &mut Cpu, sid: u32, fno: u32, send: &[u8], rsize: usize, recv: u32) 
                     put(&mut r, 0xc, 1);
                     put(&mut r, 0x14, 0x3_0000 + 0x100 * (2 * port + slot));
                 }
-                // scePadSetMainMode (0x12f860), scePadSetActAlign (0x12f9e0): word 5 = 1, accepted.
-                6 | 8 => put(&mut r, 0x14, 1),
+                // scePadSetMainMode (0x12f860): word 5 = 1, accepted.
+                6 => put(&mut r, 0x14, 1),
+                // scePadSetActAlign (0x12f9e0) {8, port, slot, -, the six bytes}: word 5 = 1, accepted. The table says which motor
+                // each byte of the actuator data (`pad_frames`) drives.
+                8 => {
+                    if (w(send, 4), w(send, 8)) == (0, 0) {
+                        c.mach().iop.pad.act_align.copy_from_slice(&send[0xc..0x12]);
+                    }
+                    put(&mut r, 0x14, 1);
+                }
                 // The pressure-sensitive buttons on (0x12fb68): word 4 = 1.
                 10 => put(&mut r, 0x10, 1),
                 // 0x18 (0x12fd50): the caller reads nothing back.
@@ -594,5 +614,26 @@ pub fn pad_frames(c: &mut Cpu) {
             f[0x72] = 1;
         }
         ee_write(c, half, &f);
+        // scePadSetActDirect (0x12f918) sends 0x20 bytes of its buffer with SifSetDma to the port's area in IOP RAM, alternating
+        // between its two halves: +0 a counter, +4 1, +8 6 (bytes), +0xC the six bytes of actuator data. padman drives the pad's
+        // motors with the half the counter says is newer; the table from scePadSetActAlign says which byte is which motor.
+        if port == 0 && slot == 0 {
+            let area = (0x3_0000 + 0x100 * (2 * port + slot)) as usize;
+            let iop = &mut c.mach().iop;
+            let half = |o: usize| (w(&iop.ram, area + o), o);
+            let (counter, o) = half(0).max(half(0x20));
+            let d = &iop.ram[area + o + 0xc..area + o + 0x12];
+            let mut r = Rumble::default();
+            if counter != 0 {
+                for k in 0..6 {
+                    match iop.pad.act_align[k] {
+                        0 => r.small = d[k] != 0,
+                        1 => r.large = d[k],
+                        _ => {}
+                    }
+                }
+            }
+            iop.pad.rumble = r;
+        }
     }
 }

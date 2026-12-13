@@ -500,8 +500,9 @@ pub struct Scene {
     shrubs: Option<(Vec<uyafmt::shrub::ShrubClass>, Vec<uyafmt::core::Texture>, Vec<uyafmt::core::ClassRecord>, uyafmt::gameplay::Gameplay)>,
     /// What the ties need: the classes, their textures and records (the instances are in `shrubs`' gameplay block).
     ties: (Vec<uyafmt::tie::TieClass>, Vec<uyafmt::core::Texture>, Vec<uyafmt::core::ClassRecord>),
-    /// What the mobies need: the core's decoded classes, their records and the moby textures.
-    mobies: (Vec<Option<uyafmt::moby::MobyClass>>, Vec<uyafmt::core::ClassRecord>, Vec<uyafmt::core::Texture>, u32),
+    /// What the mobies need: the core's decoded classes, their records, the moby textures, the first special texture's index and
+    /// the classes' textures through their palette variants (`Core::moby_variants`).
+    mobies: (Vec<Option<uyafmt::moby::MobyClass>>, Vec<uyafmt::core::ClassRecord>, Vec<uyafmt::core::Texture>, u32, Vec<Vec<Vec<uyafmt::core::Texture>>>),
     /// The effect textures (program 6).
     effect_textures: Vec<uyafmt::core::Texture>,
     /// Core region 0x1A's textures (the EE's own triangles in the moby chain) and the region's core offset.
@@ -529,6 +530,7 @@ impl Scene {
             ("shrubs", self.shrubs.iter().flat_map(|s| s.1.iter()).collect()),
             ("ties", self.ties.1.iter().collect()),
             ("mobies", self.mobies.2.iter().collect()),
+            ("moby palette variants", self.mobies.4.iter().flatten().flatten().collect()),
             ("effects", self.effect_textures.iter().collect()),
             ("region 0x1A", self.quad_textures.0.iter().map(|q| &q.texture).collect()),
         ]
@@ -554,7 +556,7 @@ impl Scene {
         let specials = moby_textures.len() as u32;
         let [s2, s3] = std::mem::replace(&mut core.special_textures, [uyafmt::core::Texture { width: 0, height: 0, levels: Vec::new(), gs: None }, uyafmt::core::Texture { width: 0, height: 0, levels: Vec::new(), gs: None }]);
         moby_textures.extend([s2, s3, uyafmt::core::Texture { width: 8, height: 8, levels: vec![vec![[0x80; 4]; 64]], gs: None }]);
-        let mobies = (std::mem::take(&mut core.mobys), std::mem::take(&mut core.moby_classes), moby_textures, specials);
+        let mobies = (std::mem::take(&mut core.mobys), std::mem::take(&mut core.moby_classes), moby_textures, specials, std::mem::take(&mut core.moby_variants));
         let shrubs = Some((std::mem::take(&mut core.shrubs), std::mem::take(&mut core.shrub_textures), std::mem::take(&mut core.shrub_classes), gameplay));
         let (mut vertices, mut indices, mut draws) = (Vec::new(), Vec::new(), Vec::<Draw>::new());
         let mut keys: Vec<Key> = Vec::new();
@@ -1399,8 +1401,8 @@ impl Native {
             let (tc, tt, tr) = s.ties;
             ties = Some(std::sync::Arc::new(crate::objects::Ties::new(d, &self.queue, &self.mat_layout, &self.objects.tie_layout, &self.view_layout, tc, &tt, &tr, &gameplay, self.globals(level)?.ties.tests)?));
         }
-        let (mc, mr, mt, specials) = s.mobies;
-        let mut mobies = crate::mobies::Mobies::new(d, &self.queue, &self.mat_layout, &self.iso, level as usize, mc, &mr, &mt, specials)?;
+        let (mc, mr, mt, specials, mv) = s.mobies;
+        let mut mobies = crate::mobies::Mobies::new(d, &self.queue, &self.mat_layout, &self.iso, level as usize, mc, &mr, &mt, specials, mv)?;
         mobies.prepare(d, &self.queue, ram, &self.globals(level)?.mobies)?;
         let mobies = Some(mobies);
         let effects = crate::effects::Effects::new(d, &self.queue, s.effect_textures, self.fx_micro.clone())?;

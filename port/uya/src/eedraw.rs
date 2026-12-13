@@ -669,7 +669,7 @@ impl EeTextures {
         let EeTextures { base, by_aref, sizes, .. } = &mut *self;
         let others = &mut by_aref.values_mut().collect::<Vec<_>>();
         let i = if name.is_some_and(|n| DIGITS.contains(&n.image())) {
-            base.push_finer(device, queue, &tx, &sharp(&tx, Some((0.2, 0.8))), others)?
+            base.push_finer(device, queue, &tx, &sharp(&tx, Some((0.4, 0.6))), others)?
         } else {
             base.push(device, queue, &tx, others)?
         };

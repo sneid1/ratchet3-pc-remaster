@@ -462,6 +462,14 @@ pub struct MobyClass {
     pub bind: Vec<[[f32; 4]; 4]>,
     /// The texture-id records (header +0x20).
     pub texture_ids: Vec<TextureIdRecord>,
+    /// The texture palettes (header +0xB: high nibble textures times low nibble variants; none when it is zero): texture t's
+    /// variant v at t x variants + v, 256 colours in index order (RGBA, alpha as stored), as the GS reads the 16 x 16 PSMCT32 image
+    /// func_L01_00437C88 uploads to the texture's palette slot (CSM1: index bits 3 and 4 swapped). The upload happens before a
+    /// moby whose +0x7E has bit 7 set is drawn, of the variant in its bits 4 to 6 (func_L01_0043EA78 at 0x43FFD8 lists it): the
+    /// helmet's colours of each armor (armor_change sets the byte).
+    pub palettes: Vec<Vec<[u8; 4]>>,
+    /// The offset of the first palette in the class (0 when it has none): an upload's source names its palette by it.
+    pub palettes_at: usize,
 }
 
 /// The fields of the 0x48-byte class header that the draw and the instance code read (see `K::Header` for the readers).
@@ -720,6 +728,7 @@ enum Part {
     Joints(Vec<Joint>),
     Bind(Vec<[[f32; 4]; 4]>),
     TexIds(Vec<TextureIdRecord>),
+    Pal(Vec<Vec<[u8; 4]>>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -1070,6 +1079,7 @@ fn assemble(parts: Vec<(usize, Part)>, b: &[u8]) -> Result<MobyClass, String> {
     let mut joints = Vec::new();
     let mut bind = Vec::new();
     let mut texture_ids = Vec::new();
+    let (mut palettes, mut palettes_at) = (Vec::new(), 0);
     let mut pa: std::collections::HashMap<usize, PacketA> = std::collections::HashMap::new();
     let mut pb: std::collections::HashMap<usize, PacketB> = std::collections::HashMap::new();
     for (at, part) in parts {
@@ -1087,12 +1097,13 @@ fn assemble(parts: Vec<(usize, Part)>, b: &[u8]) -> Result<MobyClass, String> {
             Part::Joints(j) => joints = j,
             Part::Bind(m) => bind = m,
             Part::TexIds(t) => texture_ids = t,
+            Part::Pal(p) => (palettes, palettes_at) = (p, at),
         }
     }
     let header = header.ok_or("no header part")?;
     let meshes = build_meshes(&recs, &pa, &pb)?;
     let _ = b;
-    Ok(MobyClass { header, lod, meshes, joints, bind, texture_ids })
+    Ok(MobyClass { header, lod, meshes, joints, bind, texture_ids, palettes, palettes_at })
 }
 
 /// Decodes the animation sequence of one slot of the core index's word 0x1E table (moby class 0's sequences, which func_L01_00428750
@@ -1343,7 +1354,20 @@ fn decode(kind: K, d: &[u8], size: usize, x: usize, y: usize, n: &mut Node) -> R
         }
         K::Pal => {
             m(n, 0, size);
-            Ok(Part::None)
+            // Each 0x400 bytes a 16 x 16 PSMCT32 image the GS reads as CSM1: entry i at texel j (index bits 3 and 4 swapped).
+            Ok(Part::Pal(
+                d[..size]
+                    .chunks_exact(0x400)
+                    .map(|raw| {
+                        (0..256usize)
+                            .map(|i| {
+                                let j = (i & !0x18) | ((i & 8) << 1) | ((i & 0x10) >> 1);
+                                [raw[4 * j], raw[4 * j + 1], raw[4 * j + 2], raw[4 * j + 3]]
+                            })
+                            .collect()
+                    })
+                    .collect(),
+            ))
         }
         K::Seq => {
             n.skip(0, 0x10);

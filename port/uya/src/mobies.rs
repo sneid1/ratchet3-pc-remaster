@@ -1765,6 +1765,30 @@ fn gadget_id(n: u32) -> u32 {
 fn skin_id(wad: u32, pair: u32) -> u32 {
     0x4000_0000 + (wad << 12) + pair
 }
+/// Core class `c`'s textures through its palette variant `v` (`Mobies::variants`).
+fn palette_id(c: usize, v: usize) -> u32 {
+    0x5_0000 + 16 * c as u32 + v as u32
+}
+
+/// A core class's palettes in the core (`MobyClass::palettes`): the offsets they start and end at, the class, its variant count.
+type PaletteArea = (u32, u32, usize, usize);
+
+/// Notes the palette an IMAGE transfer puts into GS memory when it is one of a core class's palettes (func_L01_00437C88 uploads
+/// texture t's variant v, 16 x 16 PSMCT32, to the texture's palette slot before a moby whose +0x7E asks for it is drawn): `cluts`
+/// keeps the variant each class texture's slot holds.
+fn palette_upload(areas: &[PaletteArea], cluts: &mut HashMap<(usize, usize), usize>, core: u32, up: &Upload) -> Result<(), String> {
+    if up.psm != 0 || up.w != 16 || up.h != 16 {
+        return Ok(());
+    }
+    let Some(o) = up.src.checked_sub(core) else { return Ok(()) };
+    let Some(&(start, _, c, variants)) = areas.iter().find(|a| (a.0..a.1).contains(&o)) else { return Ok(()) };
+    if (o - start) % 0x400 != 0 {
+        return Err(format!("native: a palette upload from {:#x}, inside core class {c}'s palettes but not at one", up.src));
+    }
+    let p = ((o - start) / 0x400) as usize;
+    cluts.insert((c, p / variants), p % variants);
+    Ok(())
+}
 
 /// TEST_1 when the moby pass starts (the traced frame's GS stream): no alpha test, Z test GEQUAL.
 const TEST_OPEN: u64 = 0x5_B00C;
@@ -1791,6 +1815,16 @@ pub(crate) struct Mobies {
     modes: Vec<u32>,
     /// Packet A's offset in the core (the class record's offset + `a_at`) -> (class, mesh).
     by_packet: HashMap<u32, (usize, usize)>,
+    /// Per core class, its textures through each of its palettes (`uyafmt::core::Core::moby_variants`: by variant, then texture),
+    /// and where the palettes lie in the core.
+    variants: Vec<Vec<Vec<uyafmt::core::Texture>>>,
+    palette_areas: Vec<PaletteArea>,
+    /// The variant each core class texture's palette slot holds in GS memory, by (class, texture): the last upload of one
+    /// (`palette_upload`), kept from frame to frame as GS memory keeps it. A texture with none holds the palette the level's load
+    /// put there, the texture's own. The level's frames upload the helmet's variant of the armor kept (armor_change sets its
+    /// moby's +0x7E) before drawing it; the armor and skin vendors' previews upload none, and draw it with the variant the level
+    /// left (the player's PCSX2 picture of the SKINS screen: the blue light of the armor worn).
+    cluts: HashMap<(usize, usize), usize>,
     /// Per texture source (`Src::id`) and TEST_1 AREF (0 when the alpha test is off), the materials (the textures shared).
     pub materials: HashMap<(u32, u16), Materials>,
     /// The native picture's runs as the last frame drew them, kept when its vertices' places in the frame before are asked for
@@ -2156,7 +2190,17 @@ impl Mobies {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, layout: &wgpu::BindGroupLayout, iso: &str, level: usize, classes: Vec<Option<MobyClass>>, records: &[uyafmt::core::ClassRecord], textures: &[uyafmt::core::Texture], specials: u32) -> Result<Mobies, String> {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, layout: &wgpu::BindGroupLayout, iso: &str, level: usize, classes: Vec<Option<MobyClass>>, records: &[uyafmt::core::ClassRecord], textures: &[uyafmt::core::Texture], specials: u32, variants: Vec<Vec<Vec<uyafmt::core::Texture>>>) -> Result<Mobies, String> {
+        let palette_areas = classes
+            .iter()
+            .zip(records)
+            .enumerate()
+            .filter_map(|(ci, (c, r))| c.as_ref().filter(|c| !c.palettes.is_empty()).map(|c| (ci, c, r)))
+            .map(|(ci, c, r)| {
+                let start = (r.offset as usize + c.palettes_at) as u32;
+                (start, start + 0x400 * c.palettes.len() as u32, ci, (c.header.palettes & 15) as usize)
+            })
+            .collect();
         let mut by_packet = HashMap::new();
         let mut base = Materials::new(device, queue, textures, 5.0, 0)?;
         for (ci, (c, r)) in classes.iter().zip(records).enumerate() {
@@ -2172,7 +2216,7 @@ impl Mobies {
                 }
             }
         }
-        Ok(Mobies { iso: iso.to_string(), specials, armors: HashMap::new(), level, scenes: HashMap::new(), bodies: HashMap::new(), gadgets: HashMap::new(), wad_pairs: HashMap::new(), classes, records: records.iter().map(|r| r.textures).collect(), modes: records.iter().map(|r| r.mode).collect(), by_packet, materials: HashMap::from([((0, 0), base)]), last: None, skin_state: uyafmt::moby::SkinState::new(), packet_bs: Default::default(), skinned: Default::default(), skin_passes: 0, skin_done: None, skin_kept: Default::default(), prepared: Vec::new(), work: Vec::new() })
+        Ok(Mobies { iso: iso.to_string(), specials, armors: HashMap::new(), level, scenes: HashMap::new(), bodies: HashMap::new(), gadgets: HashMap::new(), wad_pairs: HashMap::new(), classes, records: records.iter().map(|r| r.textures).collect(), modes: records.iter().map(|r| r.mode).collect(), by_packet, variants, palette_areas, cluts: HashMap::new(), materials: HashMap::from([((0, 0), base)]), last: None, skin_state: uyafmt::moby::SkinState::new(), packet_bs: Default::default(), skinned: Default::default(), skin_passes: 0, skin_done: None, skin_kept: Default::default(), prepared: Vec::new(), work: Vec::new() })
     }
 
     /// Armor WAD entry `entry`'s meshes and textures, decoded from the disc the first time a frame needs them.
@@ -2658,7 +2702,13 @@ impl Mobies {
         let mut work = std::mem::take(&mut self.work);
         let mut tasks: Vec<Task> = Vec::new();
         let mut plans: Vec<Plan> = Vec::with_capacity(runs.len());
+        // The IMAGE transfers before the run: the class palettes in GS memory as the run samples them.
+        let mut uploaded = 0;
         for (r, run) in runs.iter().enumerate() {
+            for (_, up) in &images[uploaded..run.images] {
+                palette_upload(&self.palette_areas, &mut self.cluts, core, up)?;
+            }
+            uploaded = run.images;
             let pa = match run.vu.packet_a {
                 Some(pa) => pa,
                 None => {
@@ -2679,6 +2729,16 @@ impl Mobies {
                 });
                 continue;
             };
+            // A core class with palettes: the materials of each variant its textures' slots hold, made the first time one is drawn.
+            if let Src::Core(c) = src {
+                for t in 0..self.variants[c].first().map_or(0, Vec::len) {
+                    if let Some(&v) = self.cluts.get(&(c, t))
+                        && !self.materials.contains_key(&(palette_id(c, v), 0))
+                    {
+                        self.materials.insert((palette_id(c, v), 0), Materials::new(device, queue, &self.variants[c][v], 5.0, 0)?);
+                    }
+                }
+            }
             let plan: Plan = 'plan: {
                 // The mesh, the bytes that map its setups' numbers, and its textures' materials id.
                 let (mesh, map, tex_src) = match src {
@@ -2705,7 +2765,18 @@ impl Mobies {
                 if eedump() {
                     eprintln!("run {r} draws {src:?} mesh {mi}: setups {:?} strips {:?}", a.textures.iter().map(|t| (t.local, map.get(t.local.max(0) as usize).copied())).collect::<Vec<_>>(), a.strips.iter().map(|s| s.texture).collect::<Vec<_>>());
                 }
-                let keys: Result<Vec<Option<(u32, Key)>>, String> = a.strips.iter().map(|s| s.texture.map(|k| a.textures.get(k).ok_or_else(|| "native: moby strip texture setup past the packet's".to_string()).and_then(|t| moby_key(t, map, tex_src, self.specials, own))).transpose()).collect();
+                // A core class's texture whose palette slot holds a variant (`cluts`) is drawn through it.
+                let through = |t: &uyafmt::moby::TextureSetup, (s, mut k): (u32, Key)| match src {
+                    Src::Core(c) if t.local >= 0 && (t.local as usize) < self.variants[c].first().map_or(0, Vec::len) => match self.cluts.get(&(c, t.local as usize)) {
+                        Some(&v) => {
+                            k.0 = t.local as u32;
+                            (palette_id(c, v), k)
+                        }
+                        None => (s, k),
+                    },
+                    _ => (s, k),
+                };
+                let keys: Result<Vec<Option<(u32, Key)>>, String> = a.strips.iter().map(|s| s.texture.map(|k| a.textures.get(k).ok_or_else(|| "native: moby strip texture setup past the packet's".to_string()).and_then(|t| moby_key(t, map, tex_src, self.specials, own).map(|key| through(t, key)))).transpose()).collect();
                 // A setup naming a texture its source does not have (a scene class's number past its images, a slot other than 0 of
                 // the body's or class 10's single texture) is not drawn.
                 let keys = keys.and_then(|ks| {

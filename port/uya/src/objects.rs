@@ -1526,11 +1526,10 @@ impl Materials {
     }
 
     /// `push` with `finer` (`t` drawn at a multiple of its resolution, one level: `eedraw::sharp`) drawn in place of `t`'s own
-    /// texels; `t`'s size, name and replacements are the texture's (eedraw's HUD digits).
+    /// texels and of any pack replacement (the pack's art holds one palette each and is as soft); `t`'s size and name are the texture's (eedraw's HUD digits).
     pub fn push_finer(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, t: &uyafmt::core::Texture, finer: &uyafmt::core::Texture, others: &mut [&mut Materials]) -> Result<u32, String> {
-        let (hd, rift, later) = crate::texnames::replacements(device, queue, t)?;
         let light = crate::texnames::light(t)?;
-        Ok(self.add((Materials::view(device, queue, finer), finer.levels.len()), t, hd, rift, later, light, others))
+        Ok(self.add((Materials::view(device, queue, finer), finer.levels.len()), t, None, None, false, light, others))
     }
 
     /// Adds a texture the port made (no GS texels, so no pack name: the prompt icons' atlas, the vector font's), shared with

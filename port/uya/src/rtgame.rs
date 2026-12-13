@@ -637,6 +637,15 @@ fn stores(m: &uyart::Machine, f: u32) -> Option<(i32, i32)> {
     Some((req?, next?))
 }
 
+/// Stops the controller's motors when the game thread ends, however it ends.
+struct StopMotors(Arc<Mutex<Input>>);
+
+impl Drop for StopMotors {
+    fn drop(&mut self) {
+        self.0.lock().expect("input lock").stop_vibration();
+    }
+}
+
 /// A disconnected renderer reports its own result to the window.
 pub(super) enum GameEnd {
     Quit,
@@ -646,6 +655,7 @@ pub(super) enum GameEnd {
 /// The game thread: input, the game's field, the frame to the renderer, paced to the console's field rate.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn game(iso: &str, (presses, clicks, warps, mice): (&[(u64, u16, u64)], &[(u64, f32, f32, bool)], &[(u32, u64)], &[(u64, f64, f64, u64)]), (fast, mut start, control): (bool, Option<u32>, bool), input: Arc<Mutex<Input>>, tx: &SyncSender<Msg>, back: &Receiver<uyart::RamCopy>, quit: &AtomicBool, field: &AtomicU64, settings: crate::settings::Settings, profile: &str, events: &EventLoopProxy<Event>, audio: &crate::audio::Options) -> Result<GameEnd, String> {
+    let _stop_motors = StopMotors(input.clone());
     // The menus as a PC game's, and the settings and bindings set in them (the profile's `bindings.txt`: `bindings.rs`); every
     // level's menu and save-message addresses (`uyafmt::menucode`).
     let bindings_file = format!("{profile}/bindings.txt");
@@ -1124,6 +1134,9 @@ pub(super) fn game(iso: &str, (presses, clicks, warps, mice): (&[(u64, u16, u64)
         let t = Instant::now();
         let mut parts = FieldParts { before: t.duration_since(at).as_secs_f64() * 1e3, ..FieldParts::default() };
         let out = m.field(pad.report()).map_err(|e| format!("play: field {f}: {e}"))?;
+        // The motors the game set this field (scePadSetActDirect), to the controller in use.
+        let rumble = m.iop.pad.rumble;
+        input.lock().expect("input lock").vibrate(f, rumble.small, rumble.large);
         let s = Instant::now();
         audio.field()?;
         parts.sound = ms_since(s);

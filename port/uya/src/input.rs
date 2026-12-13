@@ -325,6 +325,7 @@ impl Kbm {
 /// A DualSense's or DualShock 4's state, written by its reader thread from each input report.
 struct SonyPad {
     device: Device,
+    bluetooth: bool,
     pad: Pad,
 }
 
@@ -361,6 +362,13 @@ pub struct Input {
     pub controller_sticks: [u8; 4],
     /// What `field` saw pressed since the last field.
     pub presses: Presses,
+    /// The controller in use (the one used last; None: the keyboard or the control channel's), the motors as they were last
+    /// sent to it, and the thread that writes them (`rumble`).
+    rumble_target: Option<rumble::Target>,
+    rumble_out: Option<(rumble::Target, bool, u8)>,
+    rumble_game: (bool, u8),
+    rumble_tx: Option<std::sync::mpsc::Sender<rumble::Cmd>>,
+    rumble_log: bool,
 }
 
 impl Input {
@@ -376,7 +384,7 @@ impl Input {
             })
             .expect("pad scan thread");
         let now = Instant::now();
-        Input { kbm: Arc::new(Mutex::new(Kbm::default())), xinput: [None; 4], xinput_next: [now; 4], sony, sony_before: HashMap::new(), kbm_before: CENTRE, last: fixed.unwrap_or(Device::Keyboard), fixed, camera: CAMERA_GAME, direct: false, look: (0.0, 0.0), ring: false, ring_at: (0.0, 0.0), bindings: Bindings::default(), presses: Presses::default(), controller: 0, controller_was: 0, controller_sticks: [0x80; 4] }
+        Input { kbm: Arc::new(Mutex::new(Kbm::default())), xinput: [None; 4], xinput_next: [now; 4], sony, sony_before: HashMap::new(), kbm_before: CENTRE, last: fixed.unwrap_or(Device::Keyboard), fixed, camera: CAMERA_GAME, direct: false, look: (0.0, 0.0), ring: false, ring_at: (0.0, 0.0), bindings: Bindings::default(), presses: Presses::default(), controller: 0, controller_was: 0, controller_sticks: [0x80; 4], rumble_target: None, rumble_out: None, rumble_game: (false, 0), rumble_tx: None, rumble_log: std::env::var_os("UYA_RUMBLE_LOG").is_some() }
     }
 
     /// The controller the CONTROLLER tab names buttons for: the device in use if it is a controller, else one plugged in (an Xbox
@@ -419,6 +427,7 @@ impl Input {
     /// and the device used last updated.
     pub fn field(&mut self, script: u16, menu: bool) -> Pad {
         let mut used: Option<Device> = None;
+        let mut used_target: Option<Option<rumble::Target>> = None;
         self.presses = Presses::default();
         let kbm = {
             let mut k = self.kbm.lock().expect("input lock");
@@ -433,6 +442,7 @@ impl Input {
             k.ring_pointer = (self.ring && !menu).then(|| (self.ring_at.0 / RING_REACH, self.ring_at.1 / RING_REACH));
             if touched || moved || p.used_since(&self.kbm_before) {
                 used = Some(Device::Keyboard);
+                used_target = Some(None);
             }
             p
         };
@@ -458,6 +468,7 @@ impl Input {
                 let was = self.xinput[slot].unwrap_or(CENTRE);
                 if p.used_since(&was) {
                     used = Some(Device::Xbox);
+                    used_target = Some(Some(rumble::Target::Xbox(slot as u32)));
                 }
                 self.presses.pad |= p.buttons & !was.buttons;
                 pad = pad.merge(&self.bindings.remap(p).invert_right(self.camera.stick_invert));
@@ -468,6 +479,7 @@ impl Input {
             let (p, was) = (Pad { buttons: self.controller, sticks: shape(self.controller_sticks, self.camera.dead), ..CENTRE }, Pad { buttons: self.controller_was, ..CENTRE });
             if p.used_since(&was) {
                 used = Some(Device::Xbox);
+                used_target = Some(None);
             }
             self.presses.pad |= p.buttons & !was.buttons;
             pad = pad.merge(&self.bindings.remap(p));
@@ -481,11 +493,15 @@ impl Input {
                 let was = *self.sony_before.get(path).unwrap_or(&CENTRE);
                 if p.used_since(&was) {
                     used = Some(s.device);
+                    used_target = Some(Some(rumble::Target::Sony(path.clone(), s.device, s.bluetooth)));
                 }
                 self.presses.pad |= p.buttons & !was.buttons;
                 self.sony_before.insert(path.clone(), p);
                 pad = pad.merge(&self.bindings.remap(p).invert_right(self.camera.stick_invert));
             }
+        }
+        if let Some(t) = used_target {
+            self.rumble_target = t;
         }
         if let Some(d) = used {
             if d != self.last {
@@ -495,6 +511,272 @@ impl Input {
         }
         pad.buttons |= script;
         pad
+    }
+}
+
+impl Input {
+    /// The game's motors this field (`uyart::iop::Rumble`: the small one on or off, the large one 0-255) to the controller in
+    /// use, when they changed or the controller in use did: the old one is stopped, the new one gets the values. The write
+    /// itself is the rumble thread's (a HID write can block).
+    pub fn vibrate(&mut self, field: u64, small: bool, large: u8) {
+        if self.rumble_log && (small, large) != self.rumble_game {
+            println!("rumble: field {field}: the game's motors: small {} large {large}, controller in use {:?}", small as u8, self.rumble_target);
+        }
+        self.rumble_game = (small, large);
+        let want = self.rumble_target.clone().map(|t| (t, small, large));
+        if want == self.rumble_out || (self.rumble_out.is_none() && !small && large == 0) {
+            return;
+        }
+        let prev = std::mem::replace(&mut self.rumble_out, want.clone());
+        if let Some((t, ..)) = prev {
+            if want.as_ref().map(|w| &w.0) != Some(&t) {
+                self.send_rumble(t, false, 0, None);
+            }
+        }
+        if let Some((t, s, l)) = want {
+            self.send_rumble(t, s, l, None);
+        }
+    }
+
+    /// The game is over: the controller in use is stopped, and the write is done when this returns.
+    pub fn stop_vibration(&mut self) {
+        if let Some((t, ..)) = self.rumble_out.take() {
+            let (ack, done) = std::sync::mpsc::channel();
+            self.send_rumble(t, false, 0, Some(ack));
+            done.recv_timeout(Duration::from_secs(2)).expect("the rumble thread did not stop the motors");
+        }
+    }
+
+    fn send_rumble(&mut self, target: rumble::Target, small: bool, large: u8, ack: Option<std::sync::mpsc::Sender<()>>) {
+        let log = self.rumble_log;
+        let tx = self.rumble_tx.get_or_insert_with(|| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::Builder::new().name("uya rumble".into()).spawn(move || rumble::run(rx, log)).expect("rumble thread");
+            tx
+        });
+        tx.send(rumble::Cmd { target, small, large, ack }).expect("the rumble thread ended");
+    }
+}
+
+/// The motors' writes to a controller, on a thread of their own. The game's two motors go to the host pad's: the small one
+/// (on or off) to the light, high-frequency one, the large one (0-255) to the heavy, low-frequency one.
+mod rumble {
+    use super::Device;
+    use std::collections::HashMap;
+    use std::sync::mpsc::{Receiver, Sender};
+    use windows::Win32::Devices::HumanInterfaceDevice::{HidD_FreePreparsedData, HidD_GetFeature, HidD_GetPreparsedData, HidP_GetCaps, HIDP_CAPS, PHIDP_PREPARSED_DATA};
+    use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE};
+    use windows::Win32::Storage::FileSystem::{CreateFileW, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
+    use windows::Win32::UI::Input::XboxController::{XInputSetState, XINPUT_VIBRATION};
+    use windows::core::PCWSTR;
+
+    /// A controller that can vibrate: an XInput slot, or a DualSense / DualShock 4's HID interface (its path, the model, whether
+    /// it is connected by Bluetooth).
+    #[derive(Clone, PartialEq, Eq, Debug)]
+    pub enum Target {
+        Xbox(u32),
+        Sony(String, Device, bool),
+    }
+
+    pub struct Cmd {
+        pub target: Target,
+        pub small: bool,
+        pub large: u8,
+        /// Answered once the write is done.
+        pub ack: Option<Sender<()>>,
+    }
+
+    /// The standard CRC-32 (reflected, 0xEDB88320) of 0xA2 then `data`: the Bluetooth output reports end with it, over the
+    /// report's bytes preceded by 0xA2 (the HID output header the Bluetooth stack adds).
+    fn crc32(data: &[u8]) -> u32 {
+        let mut c = !0u32;
+        for &b in std::iter::once(&0xa2u8).chain(data) {
+            c ^= b as u32;
+            for _ in 0..8 {
+                c = (c >> 1) ^ (0xedb8_8320 & (c & 1).wrapping_neg());
+            }
+        }
+        !c
+    }
+
+    /// The output report that sets the motors, with only the motor-enable bits set (the lightbar, LEDs, audio and triggers are
+    /// left as they are). Layouts from the Linux kernel's drivers/hid/hid-playstation.c: DualSense (`struct
+    /// dualsense_output_report_common`, lines 270-299: valid_flag0, valid_flag1, motor_right, motor_left, ..., valid_flag2 at
+    /// 38 of 47 bytes): USB report 0x02, the id and the common part, 48 bytes as SDL_hidapi_ps5.c sends it (`report_size = 48`;
+    /// the kernel's 63 has 15 more zeros; `write` pads either to the length Windows asks for); Bluetooth 0x31, 78 bytes (87-88, 301-309),
+    /// byte 1 the sequence number in the high nibble, byte 2 the tag 0x10, the common part from 3, the CRC at 74 (1257-1271).
+    /// Rumble (1330-1340): flag0 HAPTICS_SELECT, and with firmware 2.21 or newer (`v2`: 1806) flag2 COMPATIBLE_VIBRATION2,
+    /// else flag0 COMPATIBLE_VIBRATION; motor_left is the strong (large) motor, motor_right the weak (small) one (1659-1660).
+    /// DualShock 4 (`dualshock4_output_report_common`, 508-521): USB 0x05, 32 bytes (341-342, 524-529), common from 1, flag0
+    /// MOTOR 0x01 (390), motor_right and motor_left at 4 and 5; Bluetooth 0x11, 78 bytes (343-344, 531-539), hw_control at 1
+    /// = HID | CRC32 = 0xC0 (386-387, 2356), audio_control at 2, common from 3 (motors at 6 and 7), the CRC at 74. The CRC
+    /// (1306-1317, 2358-2371) is the standard CRC-32 over 0xA2 then the report but its last 4 bytes, little endian. The same
+    /// layouts, ids and the 0xA2 seed are in SDL's SDL_hidapi_ps5.c (lines 166-179, 718-731, 1091-1112) and
+    /// SDL_hidapi_ps4.c (706, 981).
+    fn report(device: Device, bluetooth: bool, v2: bool, small: bool, large: u8, seq: &mut u8) -> Vec<u8> {
+        let right = if small { 0xff } else { 0 };
+        let mut r;
+        match (device, bluetooth) {
+            (Device::DualSense, false) => {
+                r = vec![0u8; 48];
+                r[0] = 0x02;
+                dualsense_motors(&mut r[1..], v2, right, large);
+            }
+            (Device::DualSense, true) => {
+                r = vec![0u8; 78];
+                r[0] = 0x31;
+                r[1] = *seq << 4;
+                *seq = (*seq + 1) & 15;
+                r[2] = 0x10;
+                dualsense_motors(&mut r[3..], v2, right, large);
+            }
+            (Device::DualShock4, false) => {
+                r = vec![0u8; 32];
+                r[0] = 0x05;
+                r[1] = 0x01;
+                r[4] = right;
+                r[5] = large;
+            }
+            (Device::DualShock4, true) => {
+                r = vec![0u8; 78];
+                r[0] = 0x11;
+                r[1] = 0xc0;
+                r[3] = 0x01;
+                r[6] = right;
+                r[7] = large;
+            }
+            (d, _) => panic!("{d:?} is not a Sony pad"),
+        }
+        if bluetooth {
+            let c = crc32(&r[..74]);
+            r[74..78].copy_from_slice(&c.to_le_bytes());
+        }
+        r
+    }
+
+    /// A DualSense's common output data (`c` starts at valid_flag0): the motors' enable bits and values.
+    fn dualsense_motors(c: &mut [u8], v2: bool, right: u8, left: u8) {
+        c[0] = 0x02;
+        if v2 {
+            c[38] = 0x04;
+        } else {
+            c[0] |= 0x01;
+        }
+        c[2] = right;
+        c[3] = left;
+    }
+
+    /// An interface opened for writing, and the output report length it takes.
+    struct Open {
+        h: HANDLE,
+        len: usize,
+        /// A DualSense with the newer vibration method (firmware 2.21 or newer: the kernel's `use_vibration_v2`).
+        v2: bool,
+    }
+
+    fn open(path: &str, device: Device) -> Result<Open, String> {
+        let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
+        let h = unsafe { CreateFileW(PCWSTR(wide.as_ptr()), GENERIC_READ.0 | GENERIC_WRITE.0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None) }.map_err(|e| format!("opening {path} for writing: {e}"))?;
+        let mut caps = HIDP_CAPS::default();
+        let ok = unsafe {
+            let mut pre = PHIDP_PREPARSED_DATA::default();
+            let got = HidD_GetPreparsedData(h, &mut pre);
+            let capped = got && HidP_GetCaps(pre, &mut caps).0 == 0x0011_0000;
+            if got {
+                let _ = HidD_FreePreparsedData(pre);
+            }
+            capped
+        };
+        if !ok {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            return Err(format!("{path}: its capabilities could not be read"));
+        }
+        // The DualSense's firmware version, from feature report 0x20 (64 bytes), the little-endian word at 44 (hid-playstation.c
+        // 1155-1176; SDL_hidapi_ps5.c 438-440). A pad that does not answer is taken as updated firmware, as SDL_hidapi_ps5.c 443-448 does.
+        let mut v2 = true;
+        if device == Device::DualSense {
+            let mut f = [0u8; 64];
+            f[0] = 0x20;
+            if unsafe { HidD_GetFeature(h, f.as_mut_ptr() as *mut _, 64) } {
+                v2 = u16::from_le_bytes([f[44], f[45]]) >= 0x0215;
+            }
+        }
+        Ok(Open { h, len: caps.OutputReportByteLength as usize, v2 })
+    }
+
+    /// One write; Ok with the API that took it.
+    fn write(c: &Cmd, handles: &mut HashMap<String, Open>, seq: &mut u8) -> Result<&'static str, String> {
+        match &c.target {
+            Target::Xbox(slot) => {
+                // The left motor is the heavy, low-frequency one; the right the light, high-frequency one.
+                let v = XINPUT_VIBRATION { wLeftMotorSpeed: c.large as u16 * 257, wRightMotorSpeed: if c.small { 0xffff } else { 0 } };
+                match unsafe { XInputSetState(*slot, &v) } {
+                    0 => Ok("XInputSetState"),
+                    e => Err(format!("XInputSetState({slot}) returned {e}")),
+                }
+            }
+            Target::Sony(path, device, bluetooth) => {
+                if !handles.contains_key(path) {
+                    handles.insert(path.clone(), open(path, *device)?);
+                }
+                let o = &handles[path];
+                let mut r = report(*device, *bluetooth, o.v2, c.small, c.large, seq);
+                // Windows takes a write of the interface's longest output report (its caps' OutputReportByteLength): a shorter
+                // report goes padded with zeros, as hidapi's hid_write pads it (src/hidapi/windows/hid.c in SDL).
+                if r.len() > o.len {
+                    return Err(format!("{device:?} {path}: its output reports are at most {} bytes, the port's is {}", o.len, r.len()));
+                }
+                r.resize(o.len, 0);
+                let mut n = 0u32;
+                match unsafe { WriteFile(o.h, Some(&r), Some(&mut n), None) } {
+                    Ok(()) => Ok(match (device, bluetooth) {
+                        (Device::DualSense, false) => "HID WriteFile, output report 0x02 (USB)",
+                        (Device::DualSense, true) => "HID WriteFile, output report 0x31 (Bluetooth, CRC32)",
+                        (_, false) => "HID WriteFile, output report 0x05 (USB)",
+                        (_, true) => "HID WriteFile, output report 0x11 (Bluetooth, CRC32)",
+                    }),
+                    Err(e) => {
+                        // The handle of a pad that failed is dropped, so one plugged in again is opened again.
+                        if let Some(o) = handles.remove(path) {
+                            unsafe {
+                                let _ = CloseHandle(o.h);
+                            }
+                        }
+                        Err(format!("WriteFile to {device:?} {path}: {e}"))
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn run(rx: Receiver<Cmd>, log: bool) {
+        let mut handles: HashMap<String, Open> = HashMap::new();
+        let mut seq = 0u8;
+        let mut first = true;
+        while let Ok(c) = rx.recv() {
+            let r = write(&c, &mut handles, &mut seq);
+            if log {
+                println!("rumble: write to {:?}: small {} large {}: {r:?}", c.target, c.small as u8, c.large);
+            }
+            match r {
+                Ok(api) => {
+                    if first && (c.small || c.large != 0) {
+                        first = false;
+                        let pad = match &c.target {
+                            Target::Xbox(slot) => format!("Xbox controller {slot}"),
+                            Target::Sony(_, d, bt) => format!("{d:?} ({})", if *bt { "Bluetooth" } else { "USB" }),
+                        };
+                        println!("input: the first vibration reached {pad}, through {api}");
+                    }
+                }
+                Err(e) => println!("input: vibration could not be written: {e}"),
+            }
+            if let Some(a) = c.ack {
+                let _ = a.send(());
+            }
+        }
     }
 }
 
@@ -554,8 +836,8 @@ mod hid {
     /// Opens every Sony game pad not open yet. A pad's interface path names Sony's vendor id as `vid_054c&pid_` over USB and as
     /// `_vid&0002054c_pid&` over Bluetooth (`{00001124-...}`, the HID service's id, before it): only the USB form was looked for,
     /// so a DualSense paired by Bluetooth, the usual way on a PC, was never opened and nothing said why (a v0.1.3 player:
-    /// "DualSense not recognized"). The pad is opened to read only (the port writes nothing to it), so another program reading it
-    /// too does not keep it closed; one that cannot be opened (held by a program that wraps it, such as Steam Input or DS4Windows,
+    /// "DualSense not recognized"). The pad is opened to read only here (the motors are written through a handle of their own,
+    /// `rumble`), so another program reading it too does not keep it closed; one that cannot be opened (held by a program that wraps it, such as Steam Input or DS4Windows,
     /// which then shows it as an Xbox pad) is said in the log.
     pub fn scan(open: &Arc<Mutex<HashMap<String, SonyPad>>>) {
         for path in interfaces() {
@@ -591,7 +873,7 @@ mod hid {
             match (ok && caps.UsagePage == 1 && caps.Usage == 5, device) {
                 (true, Some(device)) => {
                     println!("input: {device:?} found ({path}, {}, input reports of {} bytes)", if bluetooth { "Bluetooth" } else { "USB" }, caps.InputReportByteLength);
-                    open.lock().expect("input lock").insert(path.clone(), SonyPad { device, pad: CENTRE });
+                    open.lock().expect("input lock").insert(path.clone(), SonyPad { device, bluetooth, pad: CENTRE });
                     let (open, len, raw) = (open.clone(), caps.InputReportByteLength as usize, h.0 as isize);
                     std::thread::Builder::new().name("uya pad".into()).spawn(move || read(HANDLE(raw as *mut _), len, device, bluetooth, &path, &open)).expect("pad reader thread");
                 }
